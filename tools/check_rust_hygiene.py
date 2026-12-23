@@ -1264,40 +1264,69 @@ def _git_repo_env(repo_root: Path) -> dict[str, str]:
     """Return an env that pins git commands to `repo_root` without dropping same-repo index overrides."""
     env = {k: v for k, v in os.environ.items() if k not in _GIT_REPO_LOC_VARS}
     raw_index = env.get("GIT_INDEX_FILE")
-    if raw_index is not None:
-        if raw_index == "":
-            env.pop("GIT_INDEX_FILE", None)
-        else:
-            keep_index = True
-            raw_git_dir = os.environ.get("GIT_DIR", "")
-            raw_work_tree = os.environ.get("GIT_WORK_TREE", "")
-            raw_common_dir = os.environ.get("GIT_COMMON_DIR", "")
-            if raw_git_dir or raw_work_tree or raw_common_dir:
-                probe_env = {k: v for k, v in env.items() if k != "GIT_INDEX_FILE"}
-                probe = subprocess.run(
-                    ["git", "rev-parse", "--git-dir", "--show-toplevel", "--git-common-dir"],
-                    cwd=repo_root,
-                    env=probe_env,
-                    capture_output=True,
-                    check=False,
-                )
-                lines = probe.stdout.decode("utf-8", errors="surrogateescape").splitlines()
-                if probe.returncode != 0 or len(lines) != 3:
-                    keep_index = False
-                else:
-                    target_git_dir = (repo_root / lines[0]).resolve()
-                    target_toplevel = (repo_root / lines[1]).resolve()
-                    target_common_dir = (repo_root / lines[2]).resolve()
-                    if (
-                        (raw_git_dir and Path(raw_git_dir).resolve() != target_git_dir)
-                        or (raw_work_tree and Path(raw_work_tree).resolve() != target_toplevel)
-                        or (raw_common_dir and Path(raw_common_dir).resolve() != target_common_dir)
-                    ):
-                        keep_index = False
-            if keep_index:
-                env["GIT_INDEX_FILE"] = os.path.abspath(raw_index)
-            else:
-                env.pop("GIT_INDEX_FILE", None)
+    if raw_index is None:
+        return env
+    if raw_index == "":
+        env.pop("GIT_INDEX_FILE", None)
+        return env
+
+    probe_env = {k: v for k, v in env.items() if k != "GIT_INDEX_FILE"}
+    probe = subprocess.run(
+        ["git", "rev-parse", "--git-dir", "--show-toplevel", "--git-common-dir"],
+        cwd=repo_root,
+        env=probe_env,
+        capture_output=True,
+        check=False,
+    )
+    lines = probe.stdout.decode("utf-8", errors="surrogateescape").splitlines()
+    if probe.returncode != 0 or len(lines) != 3:
+        env.pop("GIT_INDEX_FILE", None)
+        return env
+
+    target_git_dir = (repo_root / lines[0]).resolve()
+    target_toplevel = (repo_root / lines[1]).resolve()
+    target_common_dir = (repo_root / lines[2]).resolve()
+
+    raw_git_dir = os.environ.get("GIT_DIR", "")
+    raw_work_tree = os.environ.get("GIT_WORK_TREE", "")
+    raw_common_dir = os.environ.get("GIT_COMMON_DIR", "")
+    has_repo_var = bool(raw_git_dir or raw_work_tree or raw_common_dir)
+    if (
+        (raw_git_dir and Path(raw_git_dir).resolve() != target_git_dir)
+        or (raw_work_tree and Path(raw_work_tree).resolve() != target_toplevel)
+        or (raw_common_dir and Path(raw_common_dir).resolve() != target_common_dir)
+    ):
+        env.pop("GIT_INDEX_FILE", None)
+        return env
+
+    abs_index = Path(os.path.abspath(raw_index))
+    resolved_index = abs_index.resolve()
+    in_target_git_dir = target_git_dir in resolved_index.parents
+    keep_index = in_target_git_dir or has_repo_var
+    if not keep_index:
+        # Without explicit repo-location vars, only keep an external index when
+        # the caller's cwd itself belongs to the exact same repository (not
+        # another repo or a nested repo under `repo_root`).
+        caller_cwd = Path.cwd()
+        cwd_probe = subprocess.run(
+            ["git", "rev-parse", "--git-dir", "--git-common-dir"],
+            cwd=caller_cwd,
+            env=probe_env,
+            capture_output=True,
+            check=False,
+        )
+        cwd_lines = cwd_probe.stdout.decode("utf-8", errors="surrogateescape").splitlines()
+        if cwd_probe.returncode == 0 and len(cwd_lines) == 2:
+            cwd_git_dir = (caller_cwd / cwd_lines[0]).resolve()
+            cwd_common_dir = (caller_cwd / cwd_lines[1]).resolve()
+            keep_index = (
+                cwd_git_dir == target_git_dir and cwd_common_dir == target_common_dir
+            )
+
+    if keep_index:
+        env["GIT_INDEX_FILE"] = str(abs_index)
+    else:
+        env.pop("GIT_INDEX_FILE", None)
     return env
 
 

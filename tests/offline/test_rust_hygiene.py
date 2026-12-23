@@ -2013,6 +2013,59 @@ class RustHygieneTests(unittest.TestCase):
                 [("src/nvidia/src/alt.rs", 2, "missing_safety_comment")],
             )
 
+            # Relative GIT_INDEX_FILE=.git/index from another repo (with no GIT_DIR /
+            # GIT_WORK_TREE / GIT_COMMON_DIR) must not redirect --repo-root to caller's index.
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(other_repo)
+                buf = io.StringIO()
+                with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": ".git/index"}):
+                    with mock.patch("sys.stdout", buf):
+                        rc = hygiene.main(["--repo-root", str(target_repo), "--staged", "--json"])
+                self.assertEqual(rc, 1)
+                self.assertEqual(
+                    [(item["path"], item["line"], item["check"]) for item in json.loads(buf.getvalue())],
+                    [("src/nvidia/src/a.rs", 2, "missing_safety_comment")],
+                )
+
+                # External index from a nested repo inside target_repo (no GIT_DIR)
+                # must also be dropped.
+                nested_repo = target_repo / "nested"
+                nested_repo.mkdir()
+                init_repo(nested_repo)
+                nested_index = root / "nested-index"
+                nested_env = dict(os.environ, GIT_INDEX_FILE=str(nested_index))
+                subprocess.run(["git", "read-tree", "HEAD"], cwd=nested_repo, env=nested_env, check=True)
+                os.chdir(nested_repo)
+                buf = io.StringIO()
+                with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": str(nested_index)}):
+                    with mock.patch("sys.stdout", buf):
+                        rc = hygiene.main(["--repo-root", str(target_repo), "--staged", "--json"])
+                self.assertEqual(rc, 1)
+                self.assertEqual(
+                    [(item["path"], item["line"], item["check"]) for item in json.loads(buf.getvalue())],
+                    [("src/nvidia/src/a.rs", 2, "missing_safety_comment")],
+                )
+
+                # Same-repo caller with an external alternate GIT_INDEX_FILE (no GIT_DIR)
+                # must keep honoring that alternate index.
+                outside_index = root / "target-alt-index"
+                outside_env = dict(os.environ, GIT_INDEX_FILE=str(outside_index))
+                subprocess.run(["git", "read-tree", "HEAD"], cwd=target_repo, env=outside_env, check=True)
+                subprocess.run(["git", "add", "src/nvidia/src/alt.rs"], cwd=target_repo, env=outside_env, check=True)
+                os.chdir(target_repo)
+                buf = io.StringIO()
+                with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": str(outside_index)}):
+                    with mock.patch("sys.stdout", buf):
+                        rc = hygiene.main(["--repo-root", str(target_repo), "--staged", "--json"])
+                self.assertEqual(rc, 1)
+                self.assertEqual(
+                    [(item["path"], item["line"], item["check"]) for item in json.loads(buf.getvalue())],
+                    [("src/nvidia/src/alt.rs", 2, "missing_safety_comment")],
+                )
+            finally:
+                os.chdir(prev_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()
