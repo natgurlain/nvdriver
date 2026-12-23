@@ -2247,6 +2247,28 @@ class RustHygieneTests(unittest.TestCase):
                 self.assertEqual(rc, 2)
                 self.assertEqual(findings, [])
                 self.assertIn("git rev-parse --git-dir failed", err_buf.getvalue())
+
+                # 4. Fail closed when external GIT_INDEX_FILE has no repo-location
+                # vars and caller cwd is outside any git repository.
+                ext_index = root / "ambiguous-ext-index"
+                ext_env = dict(os.environ, GIT_INDEX_FILE=str(ext_index))
+                subprocess.run(["git", "read-tree", "HEAD"], cwd=main_repo, env=ext_env, check=True)
+                subprocess.run(
+                    ["git", "add", "src/nvidia/src/main_bad.rs"],
+                    cwd=main_repo,
+                    env=ext_env,
+                    check=True,
+                )
+                os.chdir(non_git_dir)
+                err_buf = io.StringIO()
+                with mock.patch("sys.stderr", err_buf):
+                    rc, findings = run_staged(
+                        main_repo,
+                        {"GIT_INDEX_FILE": str(ext_index)},
+                    )
+                self.assertEqual(rc, 2)
+                self.assertEqual(findings, [])
+                self.assertIn("git rev-parse --git-dir failed", err_buf.getvalue())
             finally:
                 os.chdir(prev_cwd)
 

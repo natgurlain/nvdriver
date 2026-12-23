@@ -1260,9 +1260,7 @@ _GIT_REPO_LOC_VARS = frozenset({
 })
 
 
-def _git_rev_parse_path(
-    cwd: Path, flag: str, env: dict[str, str], *, required: bool
-) -> Path | None:
+def _git_rev_parse_path(cwd: Path, flag: str, env: dict[str, str]) -> Path:
     proc = subprocess.run(
         ["git", "rev-parse", flag],
         cwd=cwd,
@@ -1271,17 +1269,13 @@ def _git_rev_parse_path(
         check=False,
     )
     if proc.returncode != 0:
-        if required:
-            err = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"git rev-parse {flag} failed (rc={proc.returncode}): {err}")
-        return None
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git rev-parse {flag} failed (rc={proc.returncode}): {err}")
     raw = proc.stdout.decode("utf-8", errors="surrogateescape")
     if raw.endswith("\n"):
         raw = raw[:-1]
     if not raw:
-        if required:
-            raise RuntimeError(f"git rev-parse {flag} returned empty path")
-        return None
+        raise RuntimeError(f"git rev-parse {flag} returned empty path")
     return (cwd / raw).resolve()
 
 
@@ -1296,11 +1290,9 @@ def _git_repo_env(repo_root: Path) -> dict[str, str]:
         return env
 
     probe_env = {k: v for k, v in env.items() if k != "GIT_INDEX_FILE"}
-    target_git_dir = _git_rev_parse_path(repo_root, "--git-dir", probe_env, required=True)
-    target_toplevel = _git_rev_parse_path(repo_root, "--show-toplevel", probe_env, required=True)
-    target_common_dir = _git_rev_parse_path(repo_root, "--git-common-dir", probe_env, required=True)
-    if target_git_dir is None or target_toplevel is None or target_common_dir is None:
-        raise RuntimeError("git rev-parse returned no repository path")
+    target_git_dir = _git_rev_parse_path(repo_root, "--git-dir", probe_env)
+    target_toplevel = _git_rev_parse_path(repo_root, "--show-toplevel", probe_env)
+    target_common_dir = _git_rev_parse_path(repo_root, "--git-common-dir", probe_env)
 
     raw_git_dir = os.environ.get("GIT_DIR", "")
     raw_work_tree = os.environ.get("GIT_WORK_TREE", "")
@@ -1338,12 +1330,11 @@ def _git_repo_env(repo_root: Path) -> dict[str, str]:
         # the caller's cwd itself belongs to the exact same repository (not
         # another repo or a nested repo under `repo_root`).
         caller_cwd = Path.cwd()
-        cwd_git_dir = _git_rev_parse_path(caller_cwd, "--git-dir", probe_env, required=False)
-        cwd_common_dir = _git_rev_parse_path(caller_cwd, "--git-common-dir", probe_env, required=False)
-        if cwd_git_dir is not None and cwd_common_dir is not None:
-            keep_index = (
-                cwd_git_dir == target_git_dir and cwd_common_dir == target_common_dir
-            )
+        cwd_git_dir = _git_rev_parse_path(caller_cwd, "--git-dir", probe_env)
+        cwd_common_dir = _git_rev_parse_path(caller_cwd, "--git-common-dir", probe_env)
+        keep_index = (
+            cwd_git_dir == target_git_dir and cwd_common_dir == target_common_dir
+        )
 
     if keep_index:
         env["GIT_INDEX_FILE"] = str(abs_index)
