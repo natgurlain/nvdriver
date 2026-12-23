@@ -632,6 +632,89 @@ class RustHygieneTests(unittest.TestCase):
                 1,
             )
 
+            # Child path through a replaced indexed directory (A -> B) still selects indexed A/mod.rs.
+            dir_a = repo / "src/nvidia/src/A"
+            dir_b = repo / "src/nvidia/src/B"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            (dir_a / "mod.rs").write_text(
+                "pub fn bad(p: *const u32) -> u32 { unsafe { *p } }\n", encoding="utf-8"
+            )
+            (dir_b / "mod.rs").write_text("pub fn clean() {}\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "add", "src/nvidia/src/A/mod.rs", "src/nvidia/src/B/mod.rs"],
+                cwd=repo,
+                check=True,
+            )
+            (dir_a / "mod.rs").unlink()
+            dir_a.rmdir()
+            dir_a.symlink_to(dir_b)
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = hygiene.main(
+                    ["--repo-root", str(repo), "--staged", "--json", "src/nvidia/src/A/mod.rs"]
+                )
+            self.assertEqual(rc, 1)
+            self.assertEqual(
+                [item["path"] for item in json.loads(buf.getvalue())],
+                ["src/nvidia/src/A/mod.rs"],
+            )
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(repo), "--staged", "src/nvidia/src/B/mod.rs"]),
+                0,
+            )
+            alias_a = repo / "L"
+            alias_a.symlink_to(dir_a)
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = hygiene.main(
+                    ["--repo-root", str(repo), "--staged", "--json", "L/mod.rs"]
+                )
+            self.assertEqual(rc, 1)
+            self.assertEqual(
+                [item["path"] for item in json.loads(buf.getvalue())],
+                ["src/nvidia/src/A/mod.rs"],
+            )
+            # Symlinked repo_root combined with replaced indexed directory A -> B.
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = hygiene.main(
+                    [
+                        "--repo-root",
+                        str(link_root),
+                        "--staged",
+                        "--json",
+                        str(link_root / "src/nvidia/src/A/mod.rs"),
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            self.assertEqual(
+                [item["path"] for item in json.loads(buf.getvalue())],
+                ["src/nvidia/src/A/mod.rs"],
+            )
+            # Relative symlink inside a replaced indexed directory resolves against real target dir.
+            esc_dir = repo / "src/nvidia/src/E"
+            esc_dir.mkdir()
+            (esc_dir / "mod.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+            subprocess.run(["git", "add", "src/nvidia/src/E/mod.rs"], cwd=repo, check=True)
+            (esc_dir / "mod.rs").unlink()
+            esc_dir.rmdir()
+            esc_dir.symlink_to(outside_sub)
+            (outside_sub / "escape.rs").symlink_to("../real.rs")
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(repo), "--staged", "src/nvidia/src/E/escape.rs"]),
+                2,
+            )
+            # Symlink loop fails cleanly with exit 2 instead of hanging.
+            loop_a = repo / "loop_a"
+            loop_b = repo / "loop_b"
+            loop_a.symlink_to(loop_b)
+            loop_b.symlink_to(loop_a)
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(repo), "--staged", "loop_a"]),
+                2,
+            )
+
     def test_non_ascii_filename_under_ascii_stdout(self):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)

@@ -829,38 +829,72 @@ def _write_line(stream: TextIO, text: str) -> None:
         print(safe, file=stream)
 
 
+def _resolve_staged_candidate(
+    resolved_root: Path,
+    raw: str,
+    index_paths: set[str],
+    indexed_dirs: set[str],
+    has_trailing_sep: bool,
+) -> Path:
+    """Resolve symlinks only for components not protected by git index identity."""
+    p = Path(raw)
+    if p.is_absolute():
+        cur = Path(p.anchor)
+        queue = list(p.parts[1:])
+    else:
+        cur = resolved_root
+        queue = list(p.parts)
+    hops = 0
+    while queue:
+        part = queue.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        nxt = cur / part
+        try:
+            nxt_rel: str | None = nxt.relative_to(resolved_root).as_posix().rstrip("/")
+        except ValueError:
+            nxt_rel = None
+        is_last = not queue
+        protected = (nxt_rel in indexed_dirs) or (
+            nxt_rel in index_paths and is_last and not has_trailing_sep
+        )
+        if not protected and nxt.is_symlink():
+            hops += 1
+            if hops > 40:
+                raise OSError(f"too many levels of symbolic links: {raw}")
+            target = Path(os.readlink(nxt))
+            if target.is_absolute():
+                cur = Path(target.anchor)
+                queue = list(target.parts[1:]) + queue
+            else:
+                # Resolve protected symlink ancestors so relative targets expand
+                # relative to the directory that actually contains the symlink.
+                cur = cur.resolve(strict=False)
+                queue = list(target.parts) + queue
+        else:
+            cur = nxt
+    return cur
+
+
 def _match_staged_explicit_paths(
     repo_root: Path, explicit: list[str], index_paths: set[str]
 ) -> set[str]:
     resolved_root = repo_root.resolve()
+    indexed_dirs: set[str] = set()
+    for path in index_paths:
+        parts = path.split("/")
+        for idx in range(1, len(parts)):
+            indexed_dirs.add("/".join(parts[:idx]))
     separators = tuple(sep for sep in (os.sep, os.altsep) if sep)
     matched: set[str] = set()
     for raw in explicit:
-        p = Path(raw)
-        base = p if p.is_absolute() else (resolved_root / raw)
         has_trailing_sep = raw.endswith(separators)
-        if p.name in ("", ".", ".."):
-            candidate = base.resolve(strict=False)
-        else:
-            # Resolve parent directories so symlink/.. traversals stay POSIX-accurate
-            # while keeping index identity for staged files and indexed directories.
-            parent_candidate = base.parent.resolve(strict=False) / base.name
-            try:
-                parent_rel = parent_candidate.relative_to(resolved_root).as_posix().rstrip("/")
-            except ValueError:
-                parent_rel = None
-            has_indexed_descendant = parent_rel is not None and any(
-                path.startswith(f"{parent_rel}/") for path in index_paths
-            )
-            is_indexed_entry = parent_rel in index_paths and not has_trailing_sep
-            if (
-                not is_indexed_entry
-                and not has_indexed_descendant
-                and parent_candidate.is_symlink()
-            ):
-                candidate = parent_candidate.resolve(strict=False)
-            else:
-                candidate = parent_candidate
+        candidate = _resolve_staged_candidate(
+            resolved_root, raw, index_paths, indexed_dirs, has_trailing_sep
+        )
         rel = candidate.relative_to(resolved_root).as_posix().rstrip("/")
         if rel in ("", "."):
             hits = set(index_paths)
