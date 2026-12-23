@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import json
 from pathlib import Path
 import os
@@ -48,21 +48,24 @@ BANNED_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ),
     (
         "str_match",
-        re.compile(r'"#*\s*(?:\bif\b[^;{}]*?)?=>'),
+        re.compile(r'"#*\s*=>'),
         "use an if chain over le::idx::eq instead of string match arms",
     ),
 )
 
 _ALLOW_LINE_RE = re.compile(r"//\s*hygiene-allow:\s*\S+")
 _ALLOW_BLOCK_RE = re.compile(r"/\*\s*hygiene-allow:\s*(.*?)\*/", re.DOTALL)
-_DIVERGENCE_RE = re.compile(
-    r"(?://|/\*)\s*stock divergence\s+SD-\d+\b", re.IGNORECASE
-)
+_DIVERGENCE_CORE = r"stock\s+divergence\s+SD-\d+\b"
+_DIVERGENCE_RE = re.compile(rf"(?://|/\*)\s*{_DIVERGENCE_CORE}", re.IGNORECASE)
+_DIVERGENCE_TEXT_RE = re.compile(rf"\b{_DIVERGENCE_CORE}", re.IGNORECASE)
 _SAFETY_LINE_RE = re.compile(r"//\s*SAFETY:\s*\S+")
 _SAFETY_BLOCK_RE = re.compile(r"/\*\s*(?:\*\s*)?SAFETY:\s*(.*?)\*/", re.DOTALL)
 _UNSAFE_BLOCK_RE = re.compile(r"\bunsafe\s*\{")
 _UNSAFE_EXTERN_RE = re.compile(r'\bunsafe\s+extern\s+"[^"]*"\s*\{')
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_CFG_TEST_INLINE_RE = re.compile(r"\bcfg\s*\(\s*test\s*\)")
+_CFG_TEST_INNER_RE = re.compile(r"#!\s*\[[^\]]*\bcfg\s*\(\s*test\s*\)")
+_GUARDED_STR_MATCH_START_RE = re.compile(r'"#*\s*\bif\b')
 
 
 @dataclass(frozen=True)
@@ -296,8 +299,8 @@ def _skip_rust_label_prefix(masked: str, idx: int) -> int:
     return idx
 
 
-def _skip_rust_item_prefix(masked: str, idx: int) -> str | None:
-    """Return the item keyword after optional visibility/qualifiers, or None."""
+def _skip_rust_item_header(masked: str, idx: int) -> tuple[str, int] | None:
+    """If `masked[idx:]` starts a Rust item header, return `(keyword, end_offset)`."""
     n = len(masked)
     i = idx
     item_keywords = {"fn", "struct", "enum", "trait", "impl", "union", "mod", "type"}
@@ -326,9 +329,14 @@ def _skip_rust_item_prefix(masked: str, idx: int) -> str | None:
         if tok in ("async", "unsafe", "default", "const"):
             continue
         if tok in item_keywords:
-            return tok
+            return tok, i
         return None
     return None
+
+
+def _skip_rust_item_prefix(masked: str, idx: int) -> str | None:
+    header = _skip_rust_item_header(masked, idx)
+    return header[0] if header is not None else None
 
 
 _MOD_OPEN_RE = re.compile(r"\bmod\s+(?:r#)?[A-Za-z_][A-Za-z0-9_]*\s*$")
@@ -384,6 +392,91 @@ def _find_matching_delim(masked: str, start: int, open_ch: str, close_ch: str) -
     return n
 
 
+def _find_annotated_item_end(masked: str, start: int) -> int:
+    """Return the end offset of the item/field/statement starting at `start`."""
+    n = len(masked)
+    j = start
+    while j < n:
+        while j < n and masked[j] in " \t\r\n":
+            j += 1
+        if j < n and masked[j] == "#":
+            nb = j + 1
+            while nb < n and masked[nb] in " \t\r\n":
+                nb += 1
+            if nb < n and masked[nb] == "[":
+                j = _find_matching_delim(masked, nb, "[", "]") + 1
+                continue
+        break
+    # Items (fn/struct/enum/trait/impl/union/mod/type) never end at `,`.
+    # Track `<...>` depth for both items (to skip braced const-generic
+    # defaults) and fields/variants/arms (for `,` and braced const generics);
+    # control-flow statements (`if`/`while`/`match`/`for`) still end at `{`.
+    is_item = _skip_rust_item_prefix(masked, j) is not None
+    m_head = _IDENT_RE.match(masked, _skip_rust_label_prefix(masked, j))
+    is_control_flow = (
+        not is_item
+        and m_head is not None
+        and m_head.group(0) in {"if", "while", "match", "for"}
+    )
+    paren = 0
+    brack = 0
+    angle = 0
+    item_end = n
+    k = j
+    while k < n:
+        c = masked[k]
+        nxt = masked[k + 1] if k + 1 < n else ""
+        if c == "(":
+            paren += 1
+        elif c == ")" and paren > 0:
+            paren -= 1
+        elif c == "[":
+            brack += 1
+        elif c == "]" and brack > 0:
+            brack -= 1
+        elif paren == 0 and brack == 0:
+            if c == "-" and nxt == ">":
+                k += 2
+                continue
+            if c == "=" and nxt == ">":
+                angle = 0
+                k += 2
+                continue
+            if c == "<" and nxt in ("<", "="):
+                k += 2
+                continue
+            if c == ">" and nxt == "=":
+                k += 2
+                continue
+            if c == ">" and nxt == ">" and angle == 0:
+                k += 2
+                continue
+            if c == "<":
+                angle += 1
+            elif c == ">" and angle > 0:
+                angle -= 1
+        if paren == 0 and brack == 0:
+            if c == ";":
+                item_end = k + 1
+                break
+            if c == "," and not is_item and angle == 0:
+                item_end = k + 1
+                break
+            if c == "}":
+                # Tail expression or last field/arm before enclosing block closes.
+                item_end = k
+                break
+            if c == "{":
+                brace_end = _find_matching_delim(masked, k, "{", "}")
+                if angle > 0 and not is_control_flow:
+                    k = brace_end + 1 if brace_end < n else n
+                    continue
+                item_end = brace_end + 1 if brace_end < n else n
+                break
+        k += 1
+    return item_end
+
+
 def mask_cfg_test_items(masked: str) -> str:
     """Blank out `#[cfg(test)]` items and `#![cfg(test)]` remainder while preserving newlines."""
     n = len(masked)
@@ -428,86 +521,7 @@ def mask_cfg_test_items(masked: str) -> str:
                             continue
                         blank(i, n)
                         break
-                    # Skip additional attributes / whitespace to find the annotated item.
-                    j = end_attr + 1
-                    while j < n:
-                        while j < n and chars[j] in " \t\r\n":
-                            j += 1
-                        if j < n and chars[j] == "#":
-                            nb = j + 1
-                            while nb < n and chars[nb] in " \t\r\n":
-                                nb += 1
-                            if nb < n and chars[nb] == "[":
-                                j = _find_matching_delim(masked, nb, "[", "]") + 1
-                                continue
-                        break
-                    # Items (fn/struct/enum/trait/impl/union/mod/type) never end at `,`.
-                    # Track `<...>` depth for both items (to skip braced const-generic
-                    # defaults) and fields/variants/arms (for `,` and braced const generics);
-                    # control-flow statements (`if`/`while`/`match`/`for`) still end at `{`.
-                    is_item = _skip_rust_item_prefix(masked, j) is not None
-                    m_head = _IDENT_RE.match(masked, _skip_rust_label_prefix(masked, j))
-                    is_control_flow = (
-                        not is_item
-                        and m_head is not None
-                        and m_head.group(0) in {"if", "while", "match", "for"}
-                    )
-                    paren = 0
-                    brack = 0
-                    angle = 0
-                    item_end = n
-                    k = j
-                    while k < n:
-                        c = chars[k]
-                        nxt = chars[k + 1] if k + 1 < n else ""
-                        if c == "(":
-                            paren += 1
-                        elif c == ")" and paren > 0:
-                            paren -= 1
-                        elif c == "[":
-                            brack += 1
-                        elif c == "]" and brack > 0:
-                            brack -= 1
-                        elif paren == 0 and brack == 0:
-                            if c == "-" and nxt == ">":
-                                k += 2
-                                continue
-                            if c == "=" and nxt == ">":
-                                angle = 0
-                                k += 2
-                                continue
-                            if c == "<" and nxt in ("<", "="):
-                                k += 2
-                                continue
-                            if c == ">" and nxt == "=":
-                                k += 2
-                                continue
-                            if c == ">" and nxt == ">" and angle == 0:
-                                k += 2
-                                continue
-                            if c == "<":
-                                angle += 1
-                            elif c == ">" and angle > 0:
-                                angle -= 1
-                        if paren == 0 and brack == 0:
-                            if c == ";":
-                                item_end = k + 1
-                                break
-                            if c == "," and not is_item and angle == 0:
-                                item_end = k + 1
-                                break
-                            if c == "}":
-                                # Tail expression or last field/arm before enclosing block closes.
-                                item_end = k
-                                break
-                            if c == "{":
-                                brace_end = _find_matching_delim(masked, k, "{", "}")
-                                if angle > 0 and not is_control_flow:
-                                    k = brace_end + 1 if brace_end < n else n
-                                    continue
-                                item_end = brace_end + 1 if brace_end < n else n
-                                break
-                        k += 1
+                    item_end = _find_annotated_item_end(masked, end_attr + 1)
                     blank(i, item_end)
                     i = item_end
                     continue
@@ -580,6 +594,46 @@ _PAREN_CLOSE_EQ_RE = re.compile(r"\)\s*(?:==|!=)")
 _UNSAFE_KW_RE = re.compile(r"\bunsafe\b")
 
 
+def _iter_guarded_str_match_spans(prod: str) -> list[tuple[int, int]]:
+    """Return `(start, end)` spans for guarded string-literal match arms (including braced guards)."""
+    spans: list[tuple[int, int]] = []
+    n = len(prod)
+    for m in _GUARDED_STR_MATCH_START_RE.finditer(prod):
+        p = m.end()
+        while p < n:
+            ch = prod[p]
+            if ch in "([{":
+                close_ch = ")" if ch == "(" else ("]" if ch == "[" else "}")
+                end_idx = _find_matching_delim(prod, p, ch, close_ch)
+                if end_idx >= n:
+                    break
+                p = end_idx + 1
+                continue
+            if ch in ";)]}":
+                break
+            if ch == "=" and p + 1 < n and prod[p + 1] == ">":
+                spans.append((m.start(), p + 2))
+                break
+            p += 1
+    return spans
+
+
+def _is_break_label_prefix(prod: str, label_end: int) -> bool:
+    """Return True if `prod[:label_end]` ends with `break` followed by optional whitespace and `'`."""
+    p = label_end - 1
+    if p < 0 or prod[p] != "'":
+        return False
+    p -= 1
+    while p >= 0 and prod[p].isspace():
+        p -= 1
+    word_end = p + 1
+    while p >= 0 and (prod[p].isalnum() or prod[p] == "_"):
+        p -= 1
+    return prod[p + 1 : word_end] == "break" and not (
+        p >= 1 and prod[p - 1 : p + 1] == "r#"
+    )
+
+
 def _iter_paren_str_eq_spans(prod: str) -> list[tuple[int, int]]:
     """Return `(start, end)` spans for left-hand parenthesized string literals before `==`/`!=`."""
     spans: list[tuple[int, int]] = []
@@ -606,9 +660,14 @@ def _iter_paren_str_eq_spans(prod: str) -> list[tuple[int, int]]:
             continue
         # Reject function/method calls like `foo ("bar") == 1`, generic calls
         # like `size::<&str>("foo") == 3`, parenthesized callees like
-        # `(get_fn())("foo") == 1`, and indexed callees like `arr[0]("foo") == 1`,
-        # while allowing keywords (`if ("foo") == s`) and match arms (`_ => ("foo") == s`).
-        k = open_idx - 1
+        # `(get_fn())("foo") == 1`, indexed callees like `arr[0]("foo") == 1`,
+        # and raw-identifier calls like `r#break("foo") == 3`, while allowing
+        # keywords (`if ("foo") == s`), labeled `break 'out ("foo") == s`,
+        # inner/outer attributes (`#![allow(...)]\n("foo") == s`), and match arms.
+        attr_start = _strip_leading_attrs_backward(
+            prod, open_idx, skip_newlines=True, allow_inner=True
+        )
+        k = (attr_start if attr_start is not None else open_idx) - 1
         while k >= 0 and prod[k].isspace():
             k -= 1
         if k >= 0 and (
@@ -620,17 +679,31 @@ def _iter_paren_str_eq_spans(prod: str) -> list[tuple[int, int]]:
             word_end = k + 1
             while k >= 0 and (prod[k].isalnum() or prod[k] == "_"):
                 k -= 1
-            if prod[k + 1 : word_end] not in _PAREN_EQ_KEYWORDS:
+            word = prod[k + 1 : word_end]
+            is_raw_ident = (
+                k >= 1
+                and prod[k - 1 : k + 1] == "r#"
+                and (k == 1 or not (prod[k - 2].isalnum() or prod[k - 2] == "_"))
+            )
+            label_end = k - 1 if is_raw_ident else k + 1
+            is_break_label = _is_break_label_prefix(prod, label_end)
+            if not is_break_label and (is_raw_ident or word not in _PAREN_EQ_KEYWORDS):
                 continue
         spans.append((open_idx, m.end()))
     return spans
 
 
-def _strip_leading_attrs_backward(masked: str, end_offset: int) -> int | None:
-    """Walk backward from `end_offset` over horizontal whitespace and `#[...]` attributes."""
+def _strip_leading_attrs_backward(
+    masked: str,
+    end_offset: int,
+    *,
+    skip_newlines: bool = False,
+    allow_inner: bool = False,
+) -> int | None:
+    """Walk backward from `end_offset` over whitespace and `#[...]` (or `#![...]`) attributes."""
     pos = end_offset
     while pos > 0:
-        while pos > 0 and masked[pos - 1].isspace() and masked[pos - 1] != "\n":
+        while pos > 0 and masked[pos - 1].isspace() and (skip_newlines or masked[pos - 1] != "\n"):
             pos -= 1
         if pos > 0 and masked[pos - 1] == "]":
             depth = 1
@@ -646,12 +719,32 @@ def _strip_leading_attrs_backward(masked: str, end_offset: int) -> int | None:
             k = j
             while k >= 0 and masked[k].isspace():
                 k -= 1
+            if allow_inner and k >= 0 and masked[k] == "!":
+                k -= 1
+                while k >= 0 and masked[k].isspace():
+                    k -= 1
             if k >= 0 and masked[k] == "#":
                 pos = k
                 continue
             return pos
         break
     return pos
+
+
+def _has_item_header_before_brace(bracket_free: str) -> bool:
+    for seg in bracket_free.split("{")[:-1]:
+        hdr = _skip_rust_item_header(seg, 0)
+        if hdr is None:
+            continue
+        kw, after_kw = hdr
+        if kw == "fn":
+            p = after_kw
+            while p < len(seg) and seg[p].isspace():
+                p += 1
+            if _IDENT_RE.match(seg, p) is None:
+                continue
+        return True
+    return False
 
 
 def _inspect_safety_comment(
@@ -683,11 +776,24 @@ def _inspect_safety_comment(
             return True, header_start_line
 
     # Consult preceding lines for single-statement initializers such as
-    # `let scratch = unsafe { ... };`, rejecting earlier statements or prior
-    # `unsafe` blocks on the same line (comments are already masked out).
+    # `let scratch = unsafe { ... };` or `let buf: [u8; 4] = unsafe { ... };`,
+    # rejecting earlier statements, item headers (`fn f() { unsafe { ... } }`),
+    # or prior `unsafe` blocks on the same line (comments are already masked out).
     prefix_line_start = masked.rfind("\n", 0, prefix_end) + 1
     line_prefix = masked[prefix_line_start:prefix_end]
-    if ";" in line_prefix or "}" in line_prefix or _UNSAFE_KW_RE.search(line_prefix):
+    bracket_free = line_prefix
+    while True:
+        stripped = re.sub(r"\[[^\[\]]*\]", "", bracket_free)
+        if stripped == bracket_free:
+            break
+        bracket_free = stripped
+    has_item_header = "{" in bracket_free and _has_item_header_before_brace(bracket_free)
+    if (
+        ";" in bracket_free
+        or "}" in bracket_free
+        or has_item_header
+        or _UNSAFE_KW_RE.search(line_prefix)
+    ):
         return False, header_start_line
 
     # Walk contiguous comment-only / attribute lines immediately above `prefix_end`.
@@ -725,16 +831,84 @@ def _inspect_safety_comment(
     return False, header_start_line
 
 
+@dataclass
+class DiffFileChange:
+    added_lines: set[int] = field(default_factory=set)
+    safety_anchors: set[int] = field(default_factory=set)
+    allow_anchors: set[int] = field(default_factory=set)
+    cfg_test_outer_anchors: set[int] = field(default_factory=set)
+    cfg_test_inner_anchors: set[int] = field(default_factory=set)
+    full_file: bool = False
+
+
+def _line_start_offset(text: str, lineno: int) -> int:
+    if lineno <= 1:
+        return 0
+    pos = 0
+    current = 1
+    while current < lineno:
+        nl = text.find("\n", pos)
+        if nl == -1:
+            return len(text)
+        pos = nl + 1
+        current += 1
+    return pos
+
+
+def _expand_cfg_test_anchors(
+    masked: str,
+    outer_anchors: set[int],
+    inner_anchors: set[int],
+) -> set[int]:
+    expanded: set[int] = set()
+    n = len(masked)
+    for ln in outer_anchors:
+        off = _line_start_offset(masked, ln)
+        if off < n:
+            end = _find_annotated_item_end(masked, off)
+            expanded.update(range(ln, _line_of(masked, max(off, end - 1)) + 1))
+    for ln in inner_anchors:
+        off = _line_start_offset(masked, ln)
+        depth = 0
+        open_brace: int | None = None
+        j = min(off, n) - 1
+        while j >= 0:
+            ch = masked[j]
+            if ch == "}":
+                depth += 1
+            elif ch == "{":
+                if depth == 0:
+                    open_brace = j
+                    break
+                depth -= 1
+            j -= 1
+        if open_brace is None:
+            if n > 0:
+                expanded.update(range(1, _line_of(masked, n - 1) + 1))
+        else:
+            close_brace = _find_matching_delim(masked, open_brace, "{", "}")
+            expanded.update(
+                range(
+                    _line_of(masked, open_brace),
+                    _line_of(masked, min(close_brace, max(0, n - 1))) + 1,
+                )
+            )
+    return expanded
+
+
 def scan_source(
     path: str,
     src: str,
     *,
     rule: str = "all",
     only_lines: set[int] | None = None,
+    diff_change: DiffFileChange | None = None,
 ) -> list[Finding]:
     """Scan a single Rust production source file and return hygiene findings."""
     if rule not in ("all", "banned", "safety"):
         raise ValueError(f"unknown rule: {rule}")
+    if only_lines is not None and diff_change is not None:
+        raise ValueError("only_lines and diff_change are mutually exclusive")
 
     raw_lines = src.split("\n")
     masked, comments = mask_comments_and_strings(src)
@@ -743,18 +917,30 @@ def scan_source(
     prod = mask_cfg_test_items(masked)
     findings: list[Finding] = []
 
+    if only_lines is None and diff_change is not None and not diff_change.full_file:
+        cfg_lines = _expand_cfg_test_anchors(
+            masked, diff_change.cfg_test_outer_anchors, diff_change.cfg_test_inner_anchors
+        )
+        banned_lines: set[int] | None = diff_change.added_lines | diff_change.allow_anchors | cfg_lines
+        safety_lines: set[int] | None = diff_change.added_lines | diff_change.safety_anchors | cfg_lines
+    else:
+        banned_lines = only_lines
+        safety_lines = only_lines
+
     if rule in ("all", "banned"):
         seen_banned: set[tuple[int, str]] = set()
         for check_name, pattern, advice in BANNED_PATTERNS:
             spans = [(m.start(), m.end()) for m in pattern.finditer(prod)]
             if check_name == "str_eq":
                 spans.extend(_iter_paren_str_eq_spans(prod))
+            elif check_name == "str_match":
+                spans.extend(_iter_guarded_str_match_spans(prod))
             for span_start, span_end in spans:
                 start_ln = _line_of(prod, span_start)
                 end_ln = _line_of(prod, max(span_start, span_end - 1))
                 if (start_ln, check_name) in seen_banned:
                     continue
-                if only_lines is not None and only_lines.isdisjoint(
+                if banned_lines is not None and banned_lines.isdisjoint(
                     range(start_ln, end_ln + 1)
                 ):
                     continue
@@ -778,10 +964,10 @@ def scan_source(
         for extern_c_lines in extern_by_mod.values():
             if len(extern_c_lines) <= 1:
                 continue
-            if only_lines is None:
+            if banned_lines is None:
                 flagged = extern_c_lines[1:]
             else:
-                flagged = [ln for ln in extern_c_lines if ln in only_lines]
+                flagged = [ln for ln in extern_c_lines if ln in banned_lines]
             for lineno in flagged:
                 if not _has_allow_comment(src, masked_lines, comments_by_end, lineno):
                     findings.append(
@@ -818,7 +1004,7 @@ def scan_source(
             )
             if has_safety:
                 continue
-            if only_lines is not None and only_lines.isdisjoint(
+            if safety_lines is not None and safety_lines.isdisjoint(
                 range(header_start_line, end_ln + 1)
             ):
                 continue
@@ -849,8 +1035,8 @@ _C_ESCAPES = {
 }
 
 
-def _unquote_git_path(raw: str) -> str:
-    """Decode a Git unified-diff `+++` target path (without stripping filename spaces)."""
+def _unquote_git_path(raw: str, *, strip_prefix: str = "b/") -> str:
+    """Decode a Git unified-diff path (without stripping filename spaces)."""
     target = raw.split("\t", 1)[0]
     if target == "/dev/null":
         return ""
@@ -876,39 +1062,105 @@ def _unquote_git_path(raw: str) -> str:
             buf.extend(ch.encode("utf-8", errors="surrogateescape"))
             i += 1
         target = buf.decode("utf-8", errors="surrogateescape")
-    if target.startswith("b/"):
-        target = target[2:]
+    if strip_prefix and target.startswith(strip_prefix):
+        target = target[len(strip_prefix) :]
     return target
 
 
-def parse_git_diff_added_lines(diff_text: str) -> dict[str, set[int]]:
-    """Map each modified/added file path to 1-indexed added or deletion-anchor line numbers."""
-    added: dict[str, set[int]] = {}
+def parse_git_diff_changes(diff_text: str) -> dict[str, DiffFileChange]:
+    """Parse added lines, deletion provenance anchors, and newly eligible renames."""
+    changes: dict[str, DiffFileChange] = {}
     current_path: str | None = None
+    pending_rename_from: str | None = None
+    in_hunk = False
+    hunk_start_line = 0
+    hunk_after_line = 0
+    hunk_deleted_lines: list[str] = []
+
+    def _flush_hunk() -> None:
+        nonlocal in_hunk, hunk_deleted_lines
+        if in_hunk and current_path is not None and hunk_deleted_lines:
+            deleted_blob = "\n".join(hunk_deleted_lines)
+            change = changes.setdefault(current_path, DiffFileChange())
+            if "SAFETY:" in deleted_blob:
+                change.safety_anchors.add(hunk_after_line)
+            if "hygiene-allow:" in deleted_blob or _DIVERGENCE_TEXT_RE.search(deleted_blob):
+                change.allow_anchors.add(hunk_after_line)
+            if _CFG_TEST_INLINE_RE.search(deleted_blob):
+                if _CFG_TEST_INNER_RE.search(deleted_blob):
+                    change.cfg_test_inner_anchors.add(hunk_start_line)
+                else:
+                    change.cfg_test_outer_anchors.add(hunk_start_line)
+                    change.cfg_test_outer_anchors.add(hunk_after_line)
+        in_hunk = False
+        hunk_deleted_lines = []
+
     for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            _flush_hunk()
+            current_path = None
+            pending_rename_from = None
+            continue
+        if line.startswith("rename from "):
+            _flush_hunk()
+            pending_rename_from = _unquote_git_path(line[12:], strip_prefix="")
+            continue
+        if line.startswith("rename to "):
+            _flush_hunk()
+            dest = _unquote_git_path(line[10:], strip_prefix="")
+            if (
+                pending_rename_from
+                and not is_production_rust_path(pending_rename_from)
+                and is_production_rust_path(dest)
+            ):
+                changes.setdefault(dest, DiffFileChange()).full_file = True
+            pending_rename_from = None
+            continue
         if line.startswith("+++ "):
+            _flush_hunk()
             decoded = _unquote_git_path(line[4:])
             current_path = decoded if decoded else None
             continue
         hunk = _HUNK_RE.match(line)
         if hunk and current_path is not None:
+            _flush_hunk()
             start = int(hunk.group(1))
             count = int(hunk.group(2)) if hunk.group(2) is not None else 1
             if count > 0:
-                added.setdefault(current_path, set()).update(range(start, start + count))
+                changes.setdefault(current_path, DiffFileChange()).added_lines.update(
+                    range(start, start + count)
+                )
+                hunk_start_line = start
+                hunk_after_line = start + count
             else:
-                # Deletion-only hunk: anchor to the line immediately following the deletion
-                # so removing the only `// SAFETY:` or allow comment still checks what remains.
-                added.setdefault(current_path, set()).add(start + 1)
-    return added
+                hunk_start_line = start + 1
+                hunk_after_line = start + 1
+            in_hunk = True
+            continue
+        if in_hunk and line.startswith("-"):
+            hunk_deleted_lines.append(line[1:])
+    _flush_hunk()
+    return changes
 
 
-def _git_diff_lines(repo_root: Path, staged: bool, diff_base: str | None) -> dict[str, set[int]]:
+def parse_git_diff_added_lines(diff_text: str) -> dict[str, set[int]]:
+    """Map each modified/added file path to its 1-indexed added line numbers."""
+    return {
+        path: set(change.added_lines)
+        for path, change in parse_git_diff_changes(diff_text).items()
+        if change.added_lines
+    }
+
+
+def _git_diff_changes(
+    repo_root: Path, staged: bool, diff_base: str | None
+) -> dict[str, DiffFileChange]:
     cmd = [
         "git",
         "-c",
         "core.quotePath=false",
         "diff",
+        "-M",
         "--unified=0",
         "--diff-filter=AMCR",
         "--no-color",
@@ -926,7 +1178,7 @@ def _git_diff_lines(repo_root: Path, staged: bool, diff_base: str | None) -> dic
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"git diff failed (rc={proc.returncode}): {err}")
-    return parse_git_diff_added_lines(
+    return parse_git_diff_changes(
         proc.stdout.decode("utf-8", errors="surrogateescape")
     )
 
@@ -1106,21 +1358,31 @@ def _collect_paths(repo_root: Path, explicit: list[str]) -> list[str]:
 
 
 def _scan_diff_files(
-    diff_map: dict[str, set[int]],
+    diff_map: dict[str, DiffFileChange],
     explicit_set: set[str] | None,
     rule: str,
     read_source: Callable[[str], str | None],
 ) -> list[Finding]:
     findings: list[Finding] = []
-    for rel, added_lines in sorted(diff_map.items()):
+    for rel, change in sorted(diff_map.items()):
         if not is_production_rust_path(rel):
             continue
         if explicit_set is not None and rel not in explicit_set:
             continue
+        if not change.full_file and not (
+            change.added_lines
+            or change.safety_anchors
+            or change.allow_anchors
+            or change.cfg_test_outer_anchors
+            or change.cfg_test_inner_anchors
+        ):
+            continue
         src = read_source(rel)
         if src is None:
             continue
-        findings.extend(scan_source(rel, src, rule=rule, only_lines=added_lines))
+        findings.extend(
+            scan_source(rel, src, rule=rule, diff_change=None if change.full_file else change)
+        )
     return findings
 
 
@@ -1155,7 +1417,7 @@ def main(argv: list[str] | None = None) -> int:
 
         all_findings: list[Finding] = []
         if args.staged:
-            diff_map = _git_diff_lines(repo_root, True, None)
+            diff_map = _git_diff_changes(repo_root, True, None)
             explicit_set = (
                 _match_staged_explicit_paths(repo_root, args.paths, _git_staged_paths(repo_root))
                 if args.paths
@@ -1168,7 +1430,7 @@ def main(argv: list[str] | None = None) -> int:
                 lambda rel: _git_read_staged(repo_root, rel),
             )
         elif args.diff_base is not None:
-            diff_map = _git_diff_lines(repo_root, False, args.diff_base)
+            diff_map = _git_diff_changes(repo_root, False, args.diff_base)
             explicit_set = set(_collect_paths(repo_root, args.paths)) if args.paths else None
             all_findings = _scan_diff_files(
                 diff_map,

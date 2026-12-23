@@ -334,6 +334,27 @@ class RustHygieneTests(unittest.TestCase):
             "    // SAFETY: stale\n"
             "    foo(); unsafe { *p }\n"
             "}\n"
+            "pub fn array_init(p: *const u32) -> [u32; 1] {\n"
+            "    // SAFETY: p is valid\n"
+            "    let buf: [u32; 1] = unsafe { [*p] };\n"
+            "    buf\n"
+            "}\n"
+            "pub fn block_init(p: *const u32) -> u32 {\n"
+            "    // SAFETY: p is valid\n"
+            "    let x = { unsafe { *p } };\n"
+            "    x\n"
+            "}\n"
+            "// SAFETY: p is valid\n"
+            "fn header_leak(p: *const u8) { unsafe { *p }; }\n"
+            "pub fn fn_ptr_init(p: *const u32) -> fn() -> u32 {\n"
+            "    // SAFETY: p is valid\n"
+            "    let cb: fn() -> u32 = { unsafe { core::mem::transmute(p) } };\n"
+            "    cb\n"
+            "}\n"
+            "pub fn nested_fn_leak(cond: bool, p: *const u8) {\n"
+            "    // SAFETY: stale\n"
+            "    if cond { fn inner(p: *const u8) { unsafe { *p }; } }\n"
+            "}\n"
         )
         findings = hygiene.scan_source("src/nvidia/src/a.rs", src, rule="safety")
         self.assertEqual(
@@ -342,6 +363,8 @@ class RustHygieneTests(unittest.TestCase):
                 (3, "missing_safety_comment"),
                 (6, "missing_safety_comment"),
                 (34, "missing_safety_comment"),
+                (47, "missing_safety_comment"),
+                (55, "missing_safety_comment"),
             ],
         )
 
@@ -353,6 +376,9 @@ class RustHygieneTests(unittest.TestCase):
             '    let _ = s != (r#"foo"#);\n'
             '    let _ = if ("foo") == s { 1 } else { 0 };\n'
             '    let _ = loop { break ("foo") == s; };\n'
+            "    let _ = 'out: loop { break 'out (\"foo\") == s; };\n"
+            "    let _ = 'out: loop { break'out (\"foo\") == s; };\n"
+            "    let _ = 'r#out: loop { break 'r#out (\"foo\") == s; };\n"
             '    let _ = match n { _ => ("foo") == s };\n'
             '    let _ = foo("bar") == 1;\n'
             '    let _ = foo(("bar")) == 1;\n'
@@ -362,15 +388,25 @@ class RustHygieneTests(unittest.TestCase):
             '    let _ = size::<&str>("foo") == 3;\n'
             '    let _ = (get_fn())("foo") == 1;\n'
             '    let _ = arr[0]("foo") == 1;\n'
+            '    let _ = r#break("foo") == 3;\n'
+            '    let _ = obj.r#break("foo") == 3;\n'
+            '    let _ = foo::r#break("foo") == 3;\n'
             "    match s {\n"
             '        "foo" if enabled => {},\n'
             '        "bar" if check(1, 2) => {},\n'
+            '        "baz" if { enabled } => {},\n'
+            '        "qux" if parse::<u32, u64>(n) => {},\n'
+            '        "quux"if enabled => {},\n'
             "        _ => {},\n"
             "    }\n"
             "    match n {\n"
             '        n if label_ok("foo") => { let _ = n; }\n'
             "        _ => {},\n"
             "    }\n"
+            "}\n"
+            "pub fn inner_attr(s: &str) -> bool {\n"
+            "    #![allow(unused_parens)]\n"
+            '    ("foo") == s\n'
             "}\n"
         )
         findings = hygiene.scan_source("src/nvidia/src/a.rs", src, rule="banned")
@@ -383,8 +419,15 @@ class RustHygieneTests(unittest.TestCase):
                 (5, "str_eq"),
                 (6, "str_eq"),
                 (7, "str_eq"),
-                (17, "str_match"),
-                (18, "str_match"),
+                (8, "str_eq"),
+                (9, "str_eq"),
+                (10, "str_eq"),
+                (23, "str_match"),
+                (24, "str_match"),
+                (25, "str_match"),
+                (26, "str_match"),
+                (27, "str_match"),
+                (37, "str_eq"),
             ],
         )
 
@@ -1050,14 +1093,44 @@ class RustHygieneTests(unittest.TestCase):
             "+++ b/src/nvidia/src/a.rs\n"
             "@@ -2 +1,0 @@\n"
             "-    // SAFETY: valid\n"
+            "+++ b/src/nvidia/src/allow.rs\n"
+            "@@ -2 +1,0 @@\n"
+            "-    // hygiene-allow: legacy\n"
+            "+++ b/src/nvidia/src/cfg.rs\n"
+            "@@ -1 +0,0 @@\n"
+            "-#[cfg(test)]\n"
+            "+++ b/src/nvidia/src/cfg_comb.rs\n"
+            "@@ -1,2 +1 @@\n"
+            "-#[cfg(test)]\n"
+            "-pub fn exposed() {\n"
+            "+pub fn helper() {\n"
+            "+++ b/src/nvidia/src/cfg_inner.rs\n"
+            "@@ -2 +1,0 @@\n"
+            "-    #![cfg(test)]\n"
+            "+++ b/src/nvidia/src/sd.rs\n"
+            "@@ -2 +1,0 @@\n"
+            "-    // stock divergence SD-12\n"
+            "+++ b/src/nvidia/src/prose.rs\n"
+            "@@ -2 +1,0 @@\n"
+            "-    // notes on stock divergence\n"
             "+++ b/src/nvidia/src/top.rs\n"
             "@@ -1 +0,0 @@\n"
-            "-// SAFETY: valid\n"
+            "-// unrelated note\n"
         )
         self.assertEqual(
             hygiene.parse_git_diff_added_lines(diff),
-            {"src/nvidia/src/a.rs": {2}, "src/nvidia/src/top.rs": {1}},
+            {"src/nvidia/src/cfg_comb.rs": {1}},
         )
+        changes = hygiene.parse_git_diff_changes(diff)
+        self.assertEqual(changes["src/nvidia/src/a.rs"].safety_anchors, {2})
+        self.assertEqual(changes["src/nvidia/src/allow.rs"].allow_anchors, {2})
+        self.assertEqual(changes["src/nvidia/src/cfg.rs"].cfg_test_outer_anchors, {1})
+        self.assertEqual(changes["src/nvidia/src/cfg_comb.rs"].cfg_test_outer_anchors, {1, 2})
+        self.assertEqual(changes["src/nvidia/src/cfg_inner.rs"].cfg_test_inner_anchors, {2})
+        self.assertEqual(changes["src/nvidia/src/sd.rs"].allow_anchors, {2})
+        self.assertEqual(changes["src/nvidia/src/prose.rs"].allow_anchors, set())
+        self.assertEqual(changes["src/nvidia/src/top.rs"].safety_anchors, set())
+        self.assertEqual(changes["src/nvidia/src/top.rs"].allow_anchors, set())
 
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
@@ -1084,17 +1157,43 @@ class RustHygieneTests(unittest.TestCase):
             )
             unrelated = repo / "src/nvidia/src/unrelated.rs"
             unrelated.write_text(
-                "pub fn h(p: *const u32) -> u32 {\n"
+                "pub fn h(p: *const u32, a: &mut [u8]) -> u32 {\n"
+                "    // unrelated comment\n"
+                "    a.fill(0);\n"
                 "    unsafe { *p }\n"
                 "    // remove me\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            allow_file = repo / "src/nvidia/src/allow_removed.rs"
+            allow_file.write_text(
+                "pub fn keep(a: &mut [u8]) {\n"
+                "    // hygiene-allow: legacy fill\n"
+                "    a.fill(0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            cfg_file = repo / "src/nvidia/src/cfg_removed.rs"
+            cfg_file.write_text(
+                "#[cfg(test)]\n"
+                "pub fn exposed(a: &mut [u8], p: *const u32) -> u32 {\n"
+                "    a.fill(0);\n"
+                "    unsafe { *p }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            renamed_src = repo / "src/nvidia/src/moved_tests.rs"
+            renamed_src.write_text(
+                "pub fn moved(a: &mut [u8]) {\n"
+                "    a.fill(0);\n"
                 "}\n",
                 encoding="utf-8",
             )
             subprocess.run(["git", "add", "."], cwd=repo, check=True)
             subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
 
-            # Delete only the SAFETY comment above both direct and attributed unsafe blocks,
-            # and delete an unrelated line below an undocumented unsafe block.
+            # Delete SAFETY comments, an allow comment, standalone #[cfg(test)],
+            # unrelated comments, and rename an excluded *_tests.rs file to production.
             direct.write_text(
                 "pub fn f(p: *const u32) -> u32 {\n"
                 "    unsafe { *p }\n"
@@ -1109,16 +1208,40 @@ class RustHygieneTests(unittest.TestCase):
                 encoding="utf-8",
             )
             unrelated.write_text(
-                "pub fn h(p: *const u32) -> u32 {\n"
+                "pub fn h(p: *const u32, a: &mut [u8]) -> u32 {\n"
+                "    a.fill(0);\n"
                 "    unsafe { *p }\n"
                 "}\n",
                 encoding="utf-8",
             )
+            allow_file.write_text(
+                "pub fn keep(a: &mut [u8]) {\n"
+                "    a.fill(0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            cfg_file.write_text(
+                "pub fn exposed(a: &mut [u8], p: *const u32) -> u32 {\n"
+                "    a.fill(0);\n"
+                "    unsafe { *p }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            renamed_dst = repo / "src/nvidia/src/moved.rs"
+            subprocess.run(
+                ["git", "mv", str(renamed_src), str(renamed_dst)],
+                cwd=repo,
+                check=True,
+            )
             subprocess.run(["git", "add", "."], cwd=repo, check=True)
 
             expected = [
+                ("src/nvidia/src/allow_removed.rs", 2, "fill"),
                 ("src/nvidia/src/attr.rs", 3, "missing_safety_comment"),
+                ("src/nvidia/src/cfg_removed.rs", 2, "fill"),
+                ("src/nvidia/src/cfg_removed.rs", 3, "missing_safety_comment"),
                 ("src/nvidia/src/direct.rs", 2, "missing_safety_comment"),
+                ("src/nvidia/src/moved.rs", 2, "fill"),
             ]
             for args in (
                 ["--repo-root", str(repo), "--staged", "--json"],
