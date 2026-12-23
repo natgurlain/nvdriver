@@ -700,7 +700,36 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual(res["boot_policy"]["mode"], "unverified")
         self.assertTrue(res["boot_policy"]["has_blacklist_nvidia"])
         self.assertTrue(res["boot_policy"]["half_applied"])
+
+        # Argument-free `options nvidia_rs \` at EOF does not confirm has_nvidia_rs_options.
+        self.put(self.etc, "modprobe.d/nvdriver.conf", "options nvidia_rs \\")
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertFalse(res["boot_policy"]["has_nvidia_rs_options"])
+        self.assertTrue(res["boot_policy"]["has_ambiguous_eof_escape"])
+
+        # Shadowed ambiguous install in nvdriver.conf must not suppress half_applied;
+        # ambiguous blacklist in nvdriver.conf still suppresses it regardless of install precedence.
+        self.put(self.etc, "modprobe.d/00-block.conf", "install nvidia /bin/false\n")
+        self.put(
+            self.etc,
+            "modprobe.d/nvdriver.conf",
+            "install nvidia /sbin/modprobe --ignore-install nvidia\\",
+        )
+        self.put(self.etc, "modules-load.d/nvdriver.conf", "nvidia_rs\n")
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertTrue(res["boot_policy"]["half_applied"])
+        self.assertTrue(any("half-applied" in w for w in res["warnings"]))
+        self.assertTrue(any("trailing backslash at EOF" in w for w in res["warnings"]))
+
+        self.put(self.etc, "modprobe.d/nvdriver.conf", "blacklist nvidia\\")
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertFalse(res["boot_policy"]["half_applied"])
+        (self.etc / "modprobe.d/00-block.conf").unlink()
         (self.etc / "modprobe.d/nvdriver.conf").unlink()
+        (self.etc / "modules-load.d/nvdriver.conf").unlink()
 
         # Repeated wildcards match cleanly without backtracking.
         self.assertEqual(

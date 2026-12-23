@@ -339,7 +339,8 @@ def _parse_modprobe_file_with_first_install(path):
     has_blocking_install = False
     has_unverified_install = False
     has_ambiguous_eof = False
-    ambiguous_nvidia_block = False
+    ambiguous_blacklist = False
+    ambiguous_install = False
     first_install = None
     has_options = False
     if state == "readable":
@@ -380,16 +381,16 @@ def _parse_modprobe_file_with_first_install(path):
                     if len(parts) > 2 or not last_tok_amb:
                         has_blacklist = True
                     elif not has_blacklist:
-                        ambiguous_nvidia_block = True
+                        ambiguous_blacklist = True
                 elif parts[0] == "options" and mod == "nvidia_rs":
-                    if len(parts) > 2 or not last_tok_amb:
+                    if len(parts) > 2:
                         has_options = True
                 elif (parts[0] == "install"
                         and (len(parts) >= 3 or (len(parts) == 2 and not last_tok_amb))
                         and _match_kmod_install_pattern(parts[1], "nvidia") != "no_match"):
                     has_unverified_install = True
                     if not has_blacklist and first_install is None:
-                        ambiguous_nvidia_block = True
+                        ambiguous_install = True
                     if first_install is None:
                         first_install = "unverified"
     return {
@@ -400,7 +401,7 @@ def _parse_modprobe_file_with_first_install(path):
         "has_ambiguous_eof_escape": has_ambiguous_eof,
         "blacklists_stock_nvidia": has_blacklist or has_blocking_install,
         "has_nvidia_rs_options": has_options,
-    }, first_install, ambiguous_nvidia_block
+    }, first_install, ambiguous_blacklist, ambiguous_install
 
 
 def _parse_modprobe_file(path):
@@ -455,7 +456,8 @@ def boot_policy(etc_root, policy_roots=None):
     ext_bl = False
     has_blacklist = False
     has_ambiguous_eof = False
-    nvdriver_ambiguous_block = False
+    nvdriver_ambiguous_blacklist = False
+    nvdriver_ambiguous_install = False
     effective_install = None
     auto = False
     opts = False
@@ -483,7 +485,7 @@ def boot_policy(etc_root, policy_roots=None):
 
     for name in sorted(effective_modprobe):
         label, entry = effective_modprobe[name]
-        parsed, first_install, ambiguous_nvidia_block = _parse_modprobe_file_with_first_install(entry)
+        parsed, first_install, amb_blacklist, amb_install = _parse_modprobe_file_with_first_install(entry)
         files[f"{label}/modprobe.d/{name}"] = parsed
         if parsed["has_blacklist_nvidia"]:
             has_blacklist = True
@@ -495,8 +497,11 @@ def boot_policy(etc_root, policy_roots=None):
             opts = True
         if parsed["has_ambiguous_eof_escape"]:
             has_ambiguous_eof = True
-        if label == "etc" and name == "nvdriver.conf" and ambiguous_nvidia_block:
-            nvdriver_ambiguous_block = True
+        if label == "etc" and name == "nvdriver.conf":
+            if amb_blacklist:
+                nvdriver_ambiguous_blacklist = True
+            if amb_install and effective_install is None:
+                nvdriver_ambiguous_install = True
         if effective_install is None and first_install is not None:
             effective_install = (label, name, first_install)
 
@@ -517,7 +522,9 @@ def boot_policy(etc_root, policy_roots=None):
 
     bad_dir = any(s not in ("visible", "missing") for s in dir_states.values())
     bad_file = any(e["state"] != "readable" for e in files.values())
-    half_applied = not (bad_dir or bad_file or nvdriver_ambiguous_block) and auto != nv_bl
+    half_applied = not (
+        bad_dir or bad_file or nvdriver_ambiguous_blacklist or nvdriver_ambiguous_install
+    ) and auto != nv_bl
     if bad_dir or bad_file or has_unverified_install or has_ambiguous_eof:
         mode = "unverified"
     elif half_applied:
