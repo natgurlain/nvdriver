@@ -150,6 +150,18 @@ class RustHygieneTests(unittest.TestCase):
         lw_findings = hygiene.scan_source("src/nvidia/src/a.rs", cfg_test_labeled_while)
         self.assertEqual([(f.line, f.check) for f in lw_findings], [(6, "from_le_bytes")])
 
+        cfg_test_unicode_labeled_while = (
+            "pub fn f(a: i32, b: i32) {\n"
+            "    #[cfg(test)]\n"
+            "    'é: while a < b {\n"
+            "        break 'é;\n"
+            "    }\n"
+            "    let _ = u32::from_le_bytes([0; 4]);\n"
+            "}\n"
+        )
+        ulw_findings = hygiene.scan_source("src/nvidia/src/a.rs", cfg_test_unicode_labeled_while)
+        self.assertEqual([(f.line, f.check) for f in ulw_findings], [(6, "from_le_bytes")])
+
     def test_banned_patterns_and_suppressions(self):
         bad_src = (
             "fn f(a: &mut [u8], b: &[u8], s: &str) {\n"
@@ -823,10 +835,10 @@ class RustHygieneTests(unittest.TestCase):
 
             # Replacing indexed A with a symlink loop, dangling symlink, or file symlink
             # must fail with exit 2 instead of silently traversing into sibling a.rs.
-            for target_path, expected_err in (
-                (dir_a, "Too many levels of symbolic links"),
-                (dir_b / "missing_dir", "No such file or directory"),
-                (dir_b / "a.rs", "not a directory"),
+            for target_path, expected_errs in (
+                (dir_a, ("Too many levels of symbolic links", "Symlink loop from")),
+                (dir_b / "missing_dir", ("No such file or directory",)),
+                (dir_b / "a.rs", ("not a directory",)),
             ):
                 dir_a.unlink()
                 dir_a.symlink_to(target_path)
@@ -836,7 +848,11 @@ class RustHygieneTests(unittest.TestCase):
                         ["--repo-root", str(repo), "--staged", "src/nvidia/src/A/../a.rs"]
                     )
                 self.assertEqual(rc, 2)
-                self.assertIn(expected_err, err_buf.getvalue())
+                stderr = err_buf.getvalue()
+                self.assertTrue(
+                    any(expected in stderr for expected in expected_errs),
+                    f"expected one of {expected_errs!r} in {stderr!r}",
+                )
 
     def test_non_ascii_filename_under_ascii_stdout(self):
         with tempfile.TemporaryDirectory() as td:

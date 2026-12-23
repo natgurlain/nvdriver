@@ -281,7 +281,7 @@ def _skip_char_literal(src: str, idx: int) -> int | None:
 
 
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_LABEL_PREFIX_RE = re.compile(r"'(?:r#)?[A-Za-z_][A-Za-z0-9_]*\s*:\s*")
+_LABEL_PREFIX_RE = re.compile(r"'(?:r#)?[^\W\d]\w*\s*:\s*")
 
 
 def _skip_rust_item_prefix(masked: str, idx: int) -> str | None:
