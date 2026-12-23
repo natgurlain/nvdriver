@@ -1216,6 +1216,66 @@ class PreflightTest(unittest.TestCase):
         self.assertTrue(res["boot_policy"]["unreadable"])
         self.assertEqual(res["boot_policy"]["files"]["etc/modprobe.d/80-big.conf"]["state"], "unavailable")
 
+    def test_boot_policy_nvidia_rs_blocking_and_empty_options(self):
+        # Argument-free `options nvidia_rs` does not count as setting options.
+        self.put(self.etc, "modprobe.d/nvdriver.conf", "options nvidia_rs\n")
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "unconfigured")
+        self.assertFalse(res["boot_policy"]["has_nvidia_rs_options"])
+        self.assertFalse(res["boot_policy"]["blocks_nvidia_rs"])
+
+        # Wildcard `install nvidia* /bin/false` blocks both stock nvidia and nvidia_rs,
+        # so mode must not be reported as autoload (even though modules-load.d lists nvidia_rs).
+        self.put(self.etc, "modprobe.d/nvdriver.conf", "install nvidia* /bin/false\n")
+        self.put(self.etc, "modules-load.d/nvdriver.conf", "nvidia_rs\n")
+        res = self.report()
+        policy = res["boot_policy"]
+        self.assertEqual(policy["mode"], "nvidia_rs_blocked")
+        self.assertTrue(policy["autoloads_nvidia_rs"])
+        self.assertTrue(policy["has_blocking_install_override"])
+        self.assertTrue(policy["has_blocking_install_nvidia_rs"])
+        self.assertTrue(policy["blocks_nvidia_rs"])
+        self.assertTrue(any("matching nvidia_rs" in w for w in res["warnings"]))
+        (self.etc / "modules-load.d/nvdriver.conf").unlink()
+
+        # Direct `install nvidia_rs /bin/false` blocks nvidia_rs without flagging stock nvidia.
+        self.put(self.etc, "modprobe.d/nvdriver.conf", "install nvidia_rs /bin/false\n")
+        res = self.report()
+        policy = res["boot_policy"]
+        self.assertEqual(policy["mode"], "nvidia_rs_blocked")
+        self.assertFalse(policy["has_blocking_install_override"])
+        self.assertTrue(policy["has_blocking_install_nvidia_rs"])
+        self.assertTrue(policy["blocks_nvidia_rs"])
+
+        # `blacklist nvidia_rs` (and hyphenated `blacklist nvidia-rs`) suppress alias autoload.
+        for body in ("blacklist nvidia_rs\n", "blacklist nvidia-rs\n"):
+            self.put(self.etc, "modprobe.d/nvdriver.conf", body)
+            res = self.report()
+            policy = res["boot_policy"]
+            self.assertEqual(policy["mode"], "nvidia_rs_blocked")
+            self.assertTrue(policy["has_blacklist_nvidia_rs"])
+            self.assertFalse(policy["has_blacklist_nvidia"])
+            self.assertTrue(policy["blocks_nvidia_rs"])
+            self.assertTrue(any("Plain blacklist directive for nvidia_rs" in w for w in res["warnings"]))
+        (self.etc / "modprobe.d/nvdriver.conf").unlink()
+
+        # Cross-file precedence: earlier unverified install for nvidia_rs prevents a later
+        # wildcard blocking rule from being reported as a confirmed nvidia_rs block.
+        self.put(
+            self.etc,
+            "modprobe.d/00-custom.conf",
+            "install nvidia_rs /sbin/modprobe --ignore-install nvidia_rs\n",
+        )
+        self.put(self.etc, "modprobe.d/90-block.conf", "install nvidia* /bin/false\n")
+        res = self.report()
+        policy = res["boot_policy"]
+        self.assertTrue(policy["has_blocking_install_override"])
+        self.assertFalse(policy["has_blocking_install_nvidia_rs"])
+        self.assertTrue(policy["has_unverified_install_nvidia_rs"])
+        self.assertEqual(policy["mode"], "unverified")
+        (self.etc / "modprobe.d/00-custom.conf").unlink()
+        (self.etc / "modprobe.d/90-block.conf").unlink()
+
     def test_summary_cli_output(self):
         self.prepared()
         self._add_pci_dev("0000:01:00.0", "0x10de", "0x2702", "0x030000", "nvidia_rs", group=40)

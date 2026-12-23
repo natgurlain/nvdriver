@@ -392,16 +392,61 @@ def _match_kmod_install_pattern(pattern, target="nvidia"):
 _BLOCKING_INSTALL_CMDS = frozenset({"/bin/false", "/usr/bin/false", "/bin/true", "/usr/bin/true"})
 
 
+def _new_target_state():
+    return {
+        "has_blacklist": False,
+        "has_blocking_install": False,
+        "has_unverified_install": False,
+        "ambiguous_blacklist": False,
+        "ambiguous_install": False,
+        "confirmed_install": None,
+        "uncertain_before_confirmed": None,
+    }
+
+
+def _record_install_match(st, pattern, target, is_blocking_cmd):
+    match_state = _match_kmod_install_pattern(pattern, target)
+    if match_state == "unverified":
+        st["has_unverified_install"] = True
+        if st["confirmed_install"] is None:
+            if is_blocking_cmd:
+                if not st["has_blacklist"]:
+                    st["ambiguous_install"] = True
+                if st["uncertain_before_confirmed"] is None:
+                    st["uncertain_before_confirmed"] = "blocking"
+            else:
+                st["uncertain_before_confirmed"] = "non_blocking"
+    elif match_state == "match":
+        if is_blocking_cmd:
+            st["has_blocking_install"] = True
+            if st["confirmed_install"] is None:
+                st["confirmed_install"] = "blocking"
+        else:
+            st["has_unverified_install"] = True
+            if st["confirmed_install"] is None:
+                st["confirmed_install"] = "unverified"
+
+
+def _record_eof_install(st, pattern, target, parts):
+    match_state = _match_kmod_install_pattern(pattern, target)
+    if match_state != "no_match":
+        st["has_unverified_install"] = True
+        if not st["has_blacklist"] and st["confirmed_install"] is None:
+            st["ambiguous_install"] = True
+        if st["confirmed_install"] is None:
+            if len(parts) >= 3 and match_state == "match":
+                st["confirmed_install"] = "unverified"
+            else:
+                st["uncertain_before_confirmed"] = "non_blocking"
+
+
 def _parse_modprobe_file_with_first_install(path):
     state, data = _read_policy_file(path)
-    has_blacklist = False
-    has_blocking_install = False
-    has_unverified_install = False
+    targets = {
+        "nvidia": _new_target_state(),
+        "nvidia_rs": _new_target_state(),
+    }
     has_ambiguous_eof = False
-    ambiguous_blacklist = False
-    ambiguous_install = False
-    confirmed_install = None
-    uncertain_before_confirmed = None
     has_options = False
     if state == "readable":
         lines, ambiguous_eof = _parse_modprobe_logical_lines(data)
@@ -410,67 +455,104 @@ def _parse_modprobe_file_with_first_install(path):
             parts = line.split()
             if len(parts) >= 2:
                 mod = parts[1].replace("-", "_")
-                if parts[0] == "blacklist" and mod == "nvidia":
-                    has_blacklist = True
+                if parts[0] == "blacklist" and mod in targets:
+                    targets[mod]["has_blacklist"] = True
                 elif parts[0] == "install" and len(parts) >= 3:
-                    match_state = _match_kmod_install_pattern(parts[1], "nvidia")
                     is_blocking_cmd = len(parts) == 3 and parts[2] in _BLOCKING_INSTALL_CMDS
-                    if match_state == "unverified":
-                        has_unverified_install = True
-                        if confirmed_install is None:
-                            if is_blocking_cmd:
-                                if not has_blacklist:
-                                    ambiguous_install = True
-                                if uncertain_before_confirmed is None:
-                                    uncertain_before_confirmed = "blocking"
-                            else:
-                                uncertain_before_confirmed = "non_blocking"
-                    elif match_state == "match":
-                        if is_blocking_cmd:
-                            has_blocking_install = True
-                            if confirmed_install is None:
-                                confirmed_install = "blocking"
-                        else:
-                            has_unverified_install = True
-                            if confirmed_install is None:
-                                confirmed_install = "unverified"
-                elif parts[0] == "options" and mod == "nvidia_rs":
+                    for target_name, st in targets.items():
+                        _record_install_match(st, parts[1], target_name, is_blocking_cmd)
+                elif parts[0] == "options" and mod == "nvidia_rs" and len(parts) > 2:
                     has_options = True
         if ambiguous_eof is not None:
             amb_line, last_tok_amb = ambiguous_eof
             parts = amb_line.split()
             if len(parts) >= 2:
                 mod = parts[1].replace("-", "_")
-                if parts[0] == "blacklist" and mod == "nvidia":
+                if parts[0] == "blacklist" and mod in targets:
+                    st = targets[mod]
                     if len(parts) > 2 or not last_tok_amb:
-                        has_blacklist = True
-                    elif not has_blacklist:
-                        ambiguous_blacklist = True
+                        st["has_blacklist"] = True
+                    elif not st["has_blacklist"]:
+                        st["ambiguous_blacklist"] = True
                 elif parts[0] == "options" and mod == "nvidia_rs":
                     if len(parts) > 2:
                         has_options = True
                 elif parts[0] == "install" and (
                     len(parts) >= 3 or (len(parts) == 2 and not last_tok_amb)
                 ):
-                    match_state = _match_kmod_install_pattern(parts[1], "nvidia")
-                    if match_state != "no_match":
-                        has_unverified_install = True
-                        if not has_blacklist and confirmed_install is None:
-                            ambiguous_install = True
-                        if confirmed_install is None:
-                            if len(parts) >= 3 and match_state == "match":
-                                confirmed_install = "unverified"
-                            else:
-                                uncertain_before_confirmed = "non_blocking"
+                    for target_name, st in targets.items():
+                        _record_eof_install(st, parts[1], target_name, parts)
+    nv = targets["nvidia"]
+    rs = targets["nvidia_rs"]
     return {
         "state": state,
-        "has_blacklist_nvidia": has_blacklist,
-        "has_blocking_install_override": has_blocking_install,
-        "has_unverified_install_override": has_unverified_install,
+        "has_blacklist_nvidia": nv["has_blacklist"],
+        "has_blocking_install_override": nv["has_blocking_install"],
+        "has_unverified_install_override": nv["has_unverified_install"],
+        "has_blacklist_nvidia_rs": rs["has_blacklist"],
+        "has_blocking_install_nvidia_rs": rs["has_blocking_install"],
+        "has_unverified_install_nvidia_rs": rs["has_unverified_install"],
+        "blocks_nvidia_rs": rs["has_blacklist"] or rs["has_blocking_install"],
         "has_ambiguous_eof_escape": has_ambiguous_eof,
-        "blacklists_stock_nvidia": has_blacklist or has_blocking_install,
+        "blacklists_stock_nvidia": nv["has_blacklist"] or nv["has_blocking_install"],
         "has_nvidia_rs_options": has_options,
-    }, uncertain_before_confirmed, confirmed_install, ambiguous_blacklist, ambiguous_install
+    }, nv, rs
+
+
+def _new_target_agg():
+    return {
+        "has_blacklist": False,
+        "nv_bl": False,
+        "ext_bl": False,
+        "nvdriver_ambiguous_blacklist": False,
+        "nvdriver_ambiguous_install": False,
+        "confirmed_install": None,
+        "saw_uncertain_before_confirmed": False,
+        "uncertain_all_blocking": True,
+        "uncertain_all_in_nvdriver": True,
+    }
+
+
+def _merge_target_agg(agg, st, label, name):
+    is_nvdriver_conf = label == "etc" and name == "nvdriver.conf"
+    if st["has_blacklist"]:
+        agg["has_blacklist"] = True
+        if is_nvdriver_conf:
+            agg["nv_bl"] = True
+        else:
+            agg["ext_bl"] = True
+    if is_nvdriver_conf:
+        if st["ambiguous_blacklist"]:
+            agg["nvdriver_ambiguous_blacklist"] = True
+        if (st["ambiguous_install"] or st["uncertain_before_confirmed"] == "blocking") and agg["confirmed_install"] is None:
+            agg["nvdriver_ambiguous_install"] = True
+    if agg["confirmed_install"] is None:
+        if st["uncertain_before_confirmed"] is not None:
+            agg["saw_uncertain_before_confirmed"] = True
+            if st["uncertain_before_confirmed"] != "blocking":
+                agg["uncertain_all_blocking"] = False
+            if not is_nvdriver_conf:
+                agg["uncertain_all_in_nvdriver"] = False
+        if st["confirmed_install"] is not None:
+            agg["confirmed_install"] = (label, name, st["confirmed_install"])
+
+
+def _finalize_target_agg(agg):
+    confirmed = agg["confirmed_install"]
+    saw_uncertain = agg["saw_uncertain_before_confirmed"]
+    has_blocking = (
+        confirmed is not None
+        and confirmed[2] == "blocking"
+        and (not saw_uncertain or agg["uncertain_all_blocking"])
+    )
+    has_unverified = saw_uncertain or (confirmed is not None and confirmed[2] == "unverified")
+    nvdriver_has_confirmed_blocking = (
+        confirmed is not None
+        and confirmed[0] == "etc"
+        and confirmed[1] == "nvdriver.conf"
+        and confirmed[2] == "blocking"
+    )
+    return has_blocking, has_unverified, nvdriver_has_confirmed_blocking
 
 
 def _parse_modprobe_file(path):
@@ -534,16 +616,9 @@ def boot_policy(etc_root, policy_roots=None):
     roots = _resolve_policy_roots(etc_root, policy_roots)
     files = {}
     dir_states = {}
-    nv_bl = False
-    ext_bl = False
-    has_blacklist = False
+    nv_agg = _new_target_agg()
+    rs_agg = _new_target_agg()
     has_ambiguous_eof = False
-    nvdriver_ambiguous_blacklist = False
-    nvdriver_ambiguous_install = False
-    confirmed_install = None
-    saw_uncertain_before_confirmed = False
-    uncertain_all_blocking = True
-    uncertain_all_in_nvdriver = True
     auto = False
     opts = False
 
@@ -552,57 +627,33 @@ def boot_policy(etc_root, policy_roots=None):
 
     for name in sorted(effective_modprobe):
         label, entry = effective_modprobe[name]
-        parsed, file_uncertain, file_confirmed, amb_blacklist, amb_install = _parse_modprobe_file_with_first_install(entry)
+        parsed, nv_st, rs_st = _parse_modprobe_file_with_first_install(entry)
         files[f"{label}/modprobe.d/{name}"] = parsed
-        if parsed["has_blacklist_nvidia"]:
-            has_blacklist = True
-            if label == "etc" and name == "nvdriver.conf":
-                nv_bl = True
-            else:
-                ext_bl = True
+        _merge_target_agg(nv_agg, nv_st, label, name)
+        _merge_target_agg(rs_agg, rs_st, label, name)
         if parsed["has_nvidia_rs_options"]:
             opts = True
         if parsed["has_ambiguous_eof_escape"]:
             has_ambiguous_eof = True
-        if label == "etc" and name == "nvdriver.conf":
-            if amb_blacklist:
-                nvdriver_ambiguous_blacklist = True
-            if (amb_install or file_uncertain == "blocking") and confirmed_install is None:
-                nvdriver_ambiguous_install = True
-        if confirmed_install is None:
-            if file_uncertain is not None:
-                saw_uncertain_before_confirmed = True
-                if file_uncertain != "blocking":
-                    uncertain_all_blocking = False
-                if not (label == "etc" and name == "nvdriver.conf"):
-                    uncertain_all_in_nvdriver = False
-            if file_confirmed is not None:
-                confirmed_install = (label, name, file_confirmed)
 
-    has_blocking_install = (
-        confirmed_install is not None
-        and confirmed_install[2] == "blocking"
-        and (not saw_uncertain_before_confirmed or uncertain_all_blocking)
-    )
-    has_unverified_install = saw_uncertain_before_confirmed or (
-        confirmed_install is not None and confirmed_install[2] == "unverified"
-    )
-    nvdriver_has_confirmed_blocking = (
-        confirmed_install is not None
-        and confirmed_install[0] == "etc"
-        and confirmed_install[1] == "nvdriver.conf"
-        and confirmed_install[2] == "blocking"
-    )
+    has_blacklist = nv_agg["has_blacklist"]
+    nv_bl = nv_agg["nv_bl"]
+    ext_bl = nv_agg["ext_bl"]
+    nvdriver_ambiguous_blacklist = nv_agg["nvdriver_ambiguous_blacklist"]
+    nvdriver_ambiguous_install = nv_agg["nvdriver_ambiguous_install"]
+    has_blocking_install, has_unverified_install, nvdriver_has_confirmed_blocking = _finalize_target_agg(nv_agg)
+    has_blacklist_rs = rs_agg["has_blacklist"]
+    has_blocking_install_rs, has_unverified_install_rs, _ = _finalize_target_agg(rs_agg)
     if has_blocking_install:
         if nvdriver_has_confirmed_blocking:
-            if not saw_uncertain_before_confirmed or uncertain_all_in_nvdriver:
+            if not nv_agg["saw_uncertain_before_confirmed"] or nv_agg["uncertain_all_in_nvdriver"]:
                 nv_bl = True
             else:
                 ext_bl = True
                 nvdriver_ambiguous_install = True
         else:
             ext_bl = True
-    elif nvdriver_has_confirmed_blocking and saw_uncertain_before_confirmed:
+    elif nvdriver_has_confirmed_blocking and nv_agg["saw_uncertain_before_confirmed"]:
         nvdriver_ambiguous_install = True
 
     for name in sorted(effective_modules_load):
@@ -619,8 +670,12 @@ def boot_policy(etc_root, policy_roots=None):
     half_applied = not (
         bad_dir or bad_file or ambiguous_blacklist_affects_nv_bl or ambiguous_install_affects_nv_bl
     ) and auto != nv_bl
-    if bad_dir or bad_file or has_unverified_install or has_ambiguous_eof:
+    if bad_dir or bad_file or has_unverified_install or has_unverified_install_rs or has_ambiguous_eof:
         mode = "unverified"
+    elif has_blocking_install_rs or has_blacklist_rs:
+        # Conservatively report both hard install blocks and alias-only blacklists
+        # for nvidia_rs; warnings and individual flags distinguish the two.
+        mode = "nvidia_rs_blocked"
     elif half_applied:
         mode = "half_applied"
     elif auto and nv_bl:
@@ -637,6 +692,10 @@ def boot_policy(etc_root, policy_roots=None):
         "has_blacklist_nvidia": has_blacklist,
         "has_blocking_install_override": has_blocking_install,
         "has_unverified_install_override": has_unverified_install,
+        "has_blacklist_nvidia_rs": has_blacklist_rs,
+        "has_blocking_install_nvidia_rs": has_blocking_install_rs,
+        "has_unverified_install_nvidia_rs": has_unverified_install_rs,
+        "blocks_nvidia_rs": has_blacklist_rs or has_blocking_install_rs,
         "has_ambiguous_eof_escape": has_ambiguous_eof,
         "blacklists_stock_nvidia": nv_bl or ext_bl,
         "autoloads_nvidia_rs": auto,
@@ -900,6 +959,21 @@ def collect(release, output, sys_root=Path("/sys"),
         warnings.append(
             "Unverified install override for nvidia found in modprobe.d "
             "(command not evaluated or disclosed); GRUB/initramfs stock fallback is unverified"
+        )
+    if policy["has_blocking_install_nvidia_rs"]:
+        warnings.append(
+            "Blocking install override matching nvidia_rs found in modprobe.d; "
+            "nvidia_rs will fail to load via modprobe until removed"
+        )
+    if policy["has_blacklist_nvidia_rs"]:
+        warnings.append(
+            "Plain blacklist directive for nvidia_rs found in modprobe.d "
+            "(suppresses alias autoload for nvidia_rs)"
+        )
+    if policy["has_unverified_install_nvidia_rs"]:
+        warnings.append(
+            "Unverified install override matching nvidia_rs found in modprobe.d; "
+            "nvidia_rs load behavior is unverified"
         )
     firmware = firmware_inventory(firmware_root, release)
     if any(state in ("inaccessible", "unavailable")
