@@ -1274,6 +1274,283 @@ class RustHygieneTests(unittest.TestCase):
         findings = hygiene.scan_source("src/nvidia/src/a.rs", src, rule="banned")
         self.assertEqual([(f.line, f.check) for f in findings], [(3, "fill"), (8, "fill")])
 
+    def test_unicode_identifiers_labels_headers_and_modules(self):
+        # Unicode label with combining mark in labeled break (`str_eq`), plus
+        # Unicode function names called before `==` (not `str_eq`).
+        src_eq = (
+            "pub fn f(s: &str) {\n"
+            "    let _ = 'e\u0301x: loop { break 'e\u0301x (\"foo\") == s; };\n"
+            "    let _ = 'e\u0301: loop { break 'e\u0301 (\"foo\") == s; };\n"
+            '    let _ = é("foo") == 3;\n'
+            '    let _ = e\u0301("foo") == 3;\n'
+            "}\n"
+        )
+        self.assertEqual(
+            [(f.line, f.check) for f in hygiene.scan_source("src/nvidia/src/a.rs", src_eq, rule="banned")],
+            [(2, "str_eq"), (3, "str_eq")],
+        )
+
+        # Unicode function names must not inherit SAFETY across the function header.
+        src_safety = (
+            "// SAFETY: p is valid\n"
+            "pub fn é(p: *const u8) { unsafe { *p }; }\n"
+            "// SAFETY: p is valid\n"
+            "pub fn e\u0301(p: *const u8) { unsafe { *p }; }\n"
+        )
+        self.assertEqual(
+            [(f.line, f.check) for f in hygiene.scan_source("src/nvidia/src/a.rs", src_safety, rule="safety")],
+            [(2, "missing_safety_comment"), (4, "missing_safety_comment")],
+        )
+
+        # Sibling Unicode modules with one extern "C" block each must stay clean.
+        src_mods = (
+            "mod é {\n"
+            '    unsafe extern "C" { fn a(); }\n'
+            "}\n"
+            "mod e\u0301 {\n"
+            '    unsafe extern "C" { fn b(); }\n'
+            "}\n"
+        )
+        self.assertEqual(hygiene.scan_source("src/nvidia/src/a.rs", src_mods, rule="banned"), [])
+
+    def test_non_directive_deletions_detached_allow_and_inner_cfg_test_scope(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            src_dir = repo / "src/nvidia/src"
+            src_dir.mkdir(parents=True)
+
+            unsafe_body = src_dir / "unsafe_body.rs"
+            unsafe_body.write_text(
+                "pub fn f(p: *const u32, q: *const u32) -> u32 {\n"
+                "    unsafe {\n"
+                "        let a = *p;\n"
+                "        let _b = *q;\n"
+                "        a\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            ml_safety = src_dir / "ml_safety.rs"
+            ml_safety.write_text(
+                "pub fn f(p: *const u32) -> u32 {\n"
+                "    /* SAFETY:\n"
+                "     * p is valid\n"
+                "     */\n"
+                "    unsafe { *p }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            ml_allow = src_dir / "ml_allow.rs"
+            ml_allow.write_text(
+                "pub fn f(a: &mut [u8]) {\n"
+                "    /* hygiene-allow:\n"
+                "     * legacy fill\n"
+                "     */\n"
+                "    a.fill(0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            detach = src_dir / "detach.rs"
+            detach.write_text(
+                "pub fn f(a: &mut [u8]) {\n"
+                "    // hygiene-allow: legacy fill\n"
+                "    a.fill(0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            inner_rename = src_dir / "inner_rename.rs"
+            inner_rename.write_text(
+                "pub fn legacy(a: &mut [u8]) { a.fill(0); }\n"
+                "fn f(a: &mut [u8]) {\n"
+                "    #![cfg(test)]\n"
+                "    a.fill(1);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            crate_inner = src_dir / "crate_inner.rs"
+            crate_inner.write_text(
+                "#![cfg(test)]\n"
+                "pub fn exposed(a: &mut [u8]) {\n"
+                "    a.fill(0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            mod_rename = src_dir / "mod_rename.rs"
+            mod_rename.write_text(
+                "pub fn legacy(a: &mut [u8]) { a.fill(0); }\n"
+                "mod m {\n"
+                "    #![cfg(test)]\n"
+                "    fn inner(a: &mut [u8]) {\n"
+                "        a.fill(1);\n"
+                "    }\n"
+                "    fn sibling(a: &mut [u8]) { a.fill(2); }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            crate_comment_brace = src_dir / "crate_comment_brace.rs"
+            crate_comment_brace.write_text(
+                "// header note {\n"
+                "#![cfg(test)]\n"
+                "pub fn hidden(a: &mut [u8]) { a.fill(0); }\n",
+                encoding="utf-8",
+            )
+            allow_rewrite = src_dir / "allow_rewrite.rs"
+            allow_rewrite.write_text(
+                "pub fn f(a: &mut [u8]) {\n"
+                "    /* hygiene-allow:\n"
+                "     * legacy fill\n"
+                "     */\n"
+                "    a.fill(0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            allow_close_edit = src_dir / "allow_close_edit.rs"
+            allow_close_edit.write_text(
+                "pub fn f(a: &mut [u8]) {\n"
+                "    /* hygiene-allow:\n"
+                "     * legacy fill\n"
+                "     */\n"
+                "    a.fill(0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            balanced_mod = src_dir / "balanced_mod.rs"
+            balanced_mod.write_text(
+                "pub fn legacy(a: &mut [u8]) { a.fill(0); }\n"
+                "mod tests {\n"
+                "    #![cfg(test)]\n"
+                "    fn t(a: &mut [u8]) { a.fill(1); }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
+
+            # 1. Delete statement inside undocumented unsafe block.
+            unsafe_body.write_text(
+                "pub fn f(p: *const u32, q: *const u32) -> u32 {\n"
+                "    unsafe {\n"
+                "        let a = *p;\n"
+                "        a\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # 2. Delete only reason line inside multiline SAFETY comment.
+            ml_safety.write_text(
+                "pub fn f(p: *const u32) -> u32 {\n"
+                "    /* SAFETY:\n"
+                "     */\n"
+                "    unsafe { *p }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # 3. Delete only reason line inside multiline hygiene-allow comment.
+            ml_allow.write_text(
+                "pub fn f(a: &mut [u8]) {\n"
+                "    /* hygiene-allow:\n"
+                "     */\n"
+                "    a.fill(0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # 4. Insert intervening line detaching previous-line hygiene-allow comment.
+            detach.write_text(
+                "pub fn f(a: &mut [u8]) {\n"
+                "    // hygiene-allow: legacy fill\n"
+                "    let _ = 1;\n"
+                "    a.fill(0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # 5. Combined hunk renaming fn header while removing #![cfg(test)] stays scoped to fn g.
+            inner_rename.write_text(
+                "pub fn legacy(a: &mut [u8]) { a.fill(0); }\n"
+                "fn g(a: &mut [u8]) {\n"
+                "    a.fill(1);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # 6. Crate-level #![cfg(test)] removal still expands to the whole file.
+            crate_inner.write_text(
+                "pub fn exposed(a: &mut [u8]) {\n"
+                "    a.fill(0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # 7. Nested module + inner fn rewrite removing #![cfg(test)] flags sibling too, not legacy.
+            mod_rename.write_text(
+                "pub fn legacy(a: &mut [u8]) { a.fill(0); }\n"
+                "pub mod m {\n"
+                "    pub fn inner(a: &mut [u8]) {\n"
+                "        a.fill(1);\n"
+                "    }\n"
+                "    fn sibling(a: &mut [u8]) { a.fill(2); }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # 8. Deleted comment containing `{` above crate-level #![cfg(test)] must still scan file.
+            crate_comment_brace.write_text(
+                "pub fn added() {}\n"
+                "pub fn hidden(a: &mut [u8]) { a.fill(0); }\n",
+                encoding="utf-8",
+            )
+            # 9. Rewriting `/* hygiene-allow:` to `/* note:` must still re-check a.fill(0).
+            allow_rewrite.write_text(
+                "pub fn f(a: &mut [u8]) {\n"
+                "    /* note:\n"
+                "     * legacy fill\n"
+                "     */\n"
+                "    a.fill(0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # 10. Deleting reason line together with editing closing `*/` must still re-check a.fill(0).
+            allow_close_edit.write_text(
+                "pub fn f(a: &mut [u8]) {\n"
+                "    /* hygiene-allow:\n"
+                "*/\n"
+                "    a.fill(0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # 11. Replacing a self-contained #![cfg(test)] module with `mod tests {}` ignores legacy.
+            balanced_mod.write_text(
+                "pub fn legacy(a: &mut [u8]) { a.fill(0); }\n"
+                "mod tests {}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+
+            expected = [
+                ("src/nvidia/src/allow_close_edit.rs", 4, "fill"),
+                ("src/nvidia/src/allow_rewrite.rs", 5, "fill"),
+                ("src/nvidia/src/crate_comment_brace.rs", 2, "fill"),
+                ("src/nvidia/src/crate_inner.rs", 2, "fill"),
+                ("src/nvidia/src/detach.rs", 4, "fill"),
+                ("src/nvidia/src/inner_rename.rs", 3, "fill"),
+                ("src/nvidia/src/ml_allow.rs", 4, "fill"),
+                ("src/nvidia/src/ml_safety.rs", 4, "missing_safety_comment"),
+                ("src/nvidia/src/mod_rename.rs", 4, "fill"),
+                ("src/nvidia/src/mod_rename.rs", 6, "fill"),
+                ("src/nvidia/src/unsafe_body.rs", 2, "missing_safety_comment"),
+            ]
+            for args in (
+                ["--repo-root", str(repo), "--staged", "--json"],
+                ["--repo-root", str(repo), "--diff-base", "HEAD", "--json"],
+            ):
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = hygiene.main(args)
+                self.assertEqual(rc, 1)
+                self.assertEqual(
+                    [(item["path"], item["line"], item["check"]) for item in json.loads(buf.getvalue())],
+                    expected,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

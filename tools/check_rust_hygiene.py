@@ -267,28 +267,61 @@ def _skip_char_literal(src: str, idx: int) -> int | None:
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
+def _is_rust_ident_start(ch: str) -> bool:
+    cat = unicodedata.category(ch)
+    return ch == "_" or cat[0] == "L" or cat == "Nl"
+
+
+def _is_rust_ident_continue(ch: str) -> bool:
+    cat = unicodedata.category(ch)
+    return ch == "_" or cat[0] in ("L", "N") or cat in ("Mn", "Mc", "Pc")
+
+
+def _match_rust_ident(text: str, idx: int) -> int | None:
+    """Return end offset of a Rust identifier (with optional `r#` prefix) at `idx`, or None."""
+    n = len(text)
+    i = idx
+    if text[i : i + 2] == "r#":
+        i += 2
+    if i >= n or not _is_rust_ident_start(text[i]):
+        return None
+    i += 1
+    while i < n and _is_rust_ident_continue(text[i]):
+        i += 1
+    return i
+
+
+def _scan_rust_ident_backward(text: str, end: int) -> tuple[int, int, bool] | None:
+    """Return `(word_start, full_start, is_raw)` for a Rust identifier ending at `end`, or None."""
+    p = end - 1
+    while p >= 0 and _is_rust_ident_continue(text[p]):
+        p -= 1
+    word_start = p + 1
+    if word_start >= end or not _is_rust_ident_start(text[word_start]):
+        return None
+    if (
+        word_start >= 2
+        and text[word_start - 2 : word_start] == "r#"
+        and (word_start == 2 or not _is_rust_ident_continue(text[word_start - 3]))
+    ):
+        return word_start, word_start - 2, True
+    return word_start, word_start, False
+
+
+def _ends_with_rust_keyword(text: str, end: int, kw: str) -> bool:
+    """Return True if `text[:end]` ends with unescaped Rust keyword `kw`."""
+    ident = _scan_rust_ident_backward(text, end)
+    return ident is not None and not ident[2] and text[ident[0] : end] == kw
+
+
 def _skip_rust_label_prefix(masked: str, idx: int) -> int:
     """Skip an optional Rust loop label `'label:` (including Unicode combining marks)."""
     n = len(masked)
     if idx >= n or masked[idx] != "'":
         return idx
-    i = idx + 1
-    if masked[i : i + 2] == "r#":
-        i += 2
-    if i >= n:
+    i = _match_rust_ident(masked, idx + 1)
+    if i is None:
         return idx
-    first = masked[i]
-    first_cat = unicodedata.category(first)
-    if not (first == "_" or first_cat[0] == "L" or first_cat == "Nl"):
-        return idx
-    i += 1
-    while i < n:
-        ch = masked[i]
-        cat = unicodedata.category(ch)
-        if ch == "_" or cat[0] in ("L", "N") or cat in ("Mn", "Mc", "Pc"):
-            i += 1
-        else:
-            break
     while i < n and masked[i].isspace():
         i += 1
     if i < n and masked[i] == ":" and not (i + 1 < n and masked[i + 1] == ":"):
@@ -339,7 +372,22 @@ def _skip_rust_item_prefix(masked: str, idx: int) -> str | None:
     return header[0] if header is not None else None
 
 
-_MOD_OPEN_RE = re.compile(r"\bmod\s+(?:r#)?[A-Za-z_][A-Za-z0-9_]*\s*$")
+def _is_mod_open_before_brace(prod: str, brace_idx: int) -> bool:
+    p = brace_idx - 1
+    while p >= 0 and prod[p].isspace():
+        p -= 1
+    if p < 0:
+        return False
+    ident = _scan_rust_ident_backward(prod, p + 1)
+    if ident is None:
+        return False
+    _, full_start, _ = ident
+    q = full_start - 1
+    if q < 0 or not prod[q].isspace():
+        return False
+    while q >= 0 and prod[q].isspace():
+        q -= 1
+    return _ends_with_rust_keyword(prod, q + 1, "mod")
 
 
 def _collect_extern_c_by_module(src: str, prod: str) -> dict[int, list[int]]:
@@ -363,8 +411,7 @@ def _collect_extern_c_by_module(src: str, prod: str) -> dict[int, list[int]]:
         if mi >= num_matches:
             break
         if ch == "{":
-            lookback = prod[max(0, i - 128) : i]
-            if _MOD_OPEN_RE.search(lookback):
+            if _is_mod_open_before_brace(prod, i):
                 mod_stack.append(i)
                 brace_is_mod.append(True)
             else:
@@ -626,12 +673,7 @@ def _is_break_label_prefix(prod: str, label_end: int) -> bool:
     p -= 1
     while p >= 0 and prod[p].isspace():
         p -= 1
-    word_end = p + 1
-    while p >= 0 and (prod[p].isalnum() or prod[p] == "_"):
-        p -= 1
-    return prod[p + 1 : word_end] == "break" and not (
-        p >= 1 and prod[p - 1 : p + 1] == "r#"
-    )
+    return _ends_with_rust_keyword(prod, p + 1, "break")
 
 
 def _iter_paren_str_eq_spans(prod: str) -> list[tuple[int, int]]:
@@ -675,17 +717,14 @@ def _iter_paren_str_eq_spans(prod: str) -> list[tuple[int, int]]:
             or (prod[k] == ">" and not (k > 0 and prod[k - 1] in "=-"))
         ):
             continue
-        if k >= 0 and (prod[k].isalnum() or prod[k] in "_:"):
-            word_end = k + 1
-            while k >= 0 and (prod[k].isalnum() or prod[k] == "_"):
-                k -= 1
-            word = prod[k + 1 : word_end]
-            is_raw_ident = (
-                k >= 1
-                and prod[k - 1 : k + 1] == "r#"
-                and (k == 1 or not (prod[k - 2].isalnum() or prod[k - 2] == "_"))
-            )
-            label_end = k - 1 if is_raw_ident else k + 1
+        if k >= 0 and prod[k] == ":":
+            continue
+        if k >= 0 and _is_rust_ident_continue(prod[k]):
+            ident = _scan_rust_ident_backward(prod, k + 1)
+            if ident is None:
+                continue
+            word_start, label_end, is_raw_ident = ident
+            word = prod[word_start : k + 1]
             is_break_label = _is_break_label_prefix(prod, label_end)
             if not is_break_label and (is_raw_ident or word not in _PAREN_EQ_KEYWORDS):
                 continue
@@ -741,7 +780,7 @@ def _has_item_header_before_brace(bracket_free: str) -> bool:
             p = after_kw
             while p < len(seg) and seg[p].isspace():
                 p += 1
-            if _IDENT_RE.match(seg, p) is None:
+            if _match_rust_ident(seg, p) is None:
                 continue
         return True
     return False
@@ -834,10 +873,12 @@ def _inspect_safety_comment(
 @dataclass
 class DiffFileChange:
     added_lines: set[int] = field(default_factory=set)
+    deletion_anchors: set[int] = field(default_factory=set)
     safety_anchors: set[int] = field(default_factory=set)
     allow_anchors: set[int] = field(default_factory=set)
     cfg_test_outer_anchors: set[int] = field(default_factory=set)
     cfg_test_inner_anchors: set[int] = field(default_factory=set)
+    cfg_test_inner_skips: dict[int, int] = field(default_factory=dict)
     full_file: bool = False
 
 
@@ -855,10 +896,24 @@ def _line_start_offset(text: str, lineno: int) -> int:
     return pos
 
 
+def _brace_depth_stats(masked: str) -> tuple[int, int]:
+    depth = 0
+    min_depth = 0
+    for ch in masked:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < min_depth:
+                min_depth = depth
+    return depth, min_depth
+
+
 def _expand_cfg_test_anchors(
     masked: str,
     outer_anchors: set[int],
     inner_anchors: set[int],
+    inner_skips: dict[int, int] | None = None,
 ) -> set[int]:
     expanded: set[int] = set()
     n = len(masked)
@@ -870,6 +925,7 @@ def _expand_cfg_test_anchors(
     for ln in inner_anchors:
         off = _line_start_offset(masked, ln)
         depth = 0
+        skips_left = (inner_skips or {}).get(ln, 0)
         open_brace: int | None = None
         j = min(off, n) - 1
         while j >= 0:
@@ -878,9 +934,13 @@ def _expand_cfg_test_anchors(
                 depth += 1
             elif ch == "{":
                 if depth == 0:
-                    open_brace = j
-                    break
-                depth -= 1
+                    if skips_left > 0:
+                        skips_left -= 1
+                    else:
+                        open_brace = j
+                        break
+                else:
+                    depth -= 1
             j -= 1
         if open_brace is None:
             if n > 0:
@@ -919,10 +979,50 @@ def scan_source(
 
     if only_lines is None and diff_change is not None and not diff_change.full_file:
         cfg_lines = _expand_cfg_test_anchors(
-            masked, diff_change.cfg_test_outer_anchors, diff_change.cfg_test_inner_anchors
+            masked,
+            diff_change.cfg_test_outer_anchors,
+            diff_change.cfg_test_inner_anchors,
+            diff_change.cfg_test_inner_skips,
         )
         banned_lines: set[int] | None = diff_change.added_lines | diff_change.allow_anchors | cfg_lines
         safety_lines: set[int] | None = diff_change.added_lines | diff_change.safety_anchors | cfg_lines
+        # Deletions or marker edits inside surviving multiline comments (e.g.
+        # removing only the reason line, rewriting `/* hygiene-allow:` to `/* note:`,
+        # or editing the closing `*/` line) must still re-check the affected code.
+        if diff_change.deletion_anchors or diff_change.allow_anchors or diff_change.added_lines:
+            for s, e, _kind in comments:
+                c_start = _line_of(src, s)
+                c_end = _line_of(src, e)
+                if c_start >= c_end:
+                    continue
+                c_text = src[s:e]
+                has_deleted_allow = any(c_start < d <= c_end for d in diff_change.allow_anchors)
+                has_deletion_inside = any(c_start < d <= c_end for d in diff_change.deletion_anchors)
+                has_added_inside = any(c_start <= a <= c_end for a in diff_change.added_lines)
+                if "SAFETY:" in c_text and has_deletion_inside:
+                    safety_lines.add(c_end)
+                if has_deleted_allow or (
+                    ("hygiene-allow:" in c_text or _DIVERGENCE_TEXT_RE.search(c_text))
+                    and (has_deletion_inside or has_added_inside)
+                ):
+                    banned_lines.add(c_end)
+                    banned_lines.add(c_end + 1)
+        # Inserting line(s) between a standalone exemption/SAFETY comment and the
+        # following code invalidates its previous-line scope; re-check that code.
+        for ln in diff_change.added_lines:
+            prev = ln - 1
+            if prev >= 1 and prev not in diff_change.added_lines and not masked_lines[prev - 1].strip():
+                after = ln
+                while after in diff_change.added_lines:
+                    after += 1
+                for s, e, kind in comments_by_end.get(prev, ()):
+                    if masked_lines[_line_of(src, s) - 1].strip():
+                        continue
+                    c_text = src[s:e]
+                    if _comment_has_allow(c_text, kind):
+                        banned_lines.add(after)
+                    if _comment_has_safety(c_text, kind):
+                        safety_lines.add(after)
     else:
         banned_lines = only_lines
         safety_lines = only_lines
@@ -1007,7 +1107,13 @@ def scan_source(
             if safety_lines is not None and safety_lines.isdisjoint(
                 range(header_start_line, end_ln + 1)
             ):
-                continue
+                deleted_inside = (
+                    only_lines is None
+                    and diff_change is not None
+                    and any(lineno < d <= end_ln for d in diff_change.deletion_anchors)
+                )
+                if not deleted_inside:
+                    continue
             findings.append(
                 Finding(
                     path=path,
@@ -1076,24 +1182,61 @@ def parse_git_diff_changes(diff_text: str) -> dict[str, DiffFileChange]:
     hunk_start_line = 0
     hunk_after_line = 0
     hunk_deleted_lines: list[str] = []
+    hunk_added_lines: list[str] = []
 
     def _flush_hunk() -> None:
-        nonlocal in_hunk, hunk_deleted_lines
+        nonlocal in_hunk, hunk_deleted_lines, hunk_added_lines
         if in_hunk and current_path is not None and hunk_deleted_lines:
             deleted_blob = "\n".join(hunk_deleted_lines)
             change = changes.setdefault(current_path, DiffFileChange())
+            change.deletion_anchors.add(hunk_after_line)
             if "SAFETY:" in deleted_blob:
                 change.safety_anchors.add(hunk_after_line)
             if "hygiene-allow:" in deleted_blob or _DIVERGENCE_TEXT_RE.search(deleted_blob):
                 change.allow_anchors.add(hunk_after_line)
             if _CFG_TEST_INLINE_RE.search(deleted_blob):
-                if _CFG_TEST_INNER_RE.search(deleted_blob):
-                    change.cfg_test_inner_anchors.add(hunk_start_line)
-                else:
+                masked_deleted, _ = mask_comments_and_strings(deleted_blob)
+                m_inner = _CFG_TEST_INNER_RE.search(masked_deleted)
+                if m_inner is not None:
+                    if hunk_start_line == hunk_after_line:
+                        change.cfg_test_inner_anchors.add(hunk_start_line)
+                    else:
+                        masked_added, _ = mask_comments_and_strings("\n".join(hunk_added_lines))
+                        pre_net, _ = _brace_depth_stats(masked_deleted[: m_inner.start()])
+                        post_net, post_min = _brace_depth_stats(masked_deleted[m_inner.end() :])
+                        added_net, added_min = _brace_depth_stats(masked_added)
+                        pre_open = max(0, pre_net)
+                        if (
+                            pre_open > 0
+                            and post_min <= -pre_open
+                            and post_net <= -pre_open
+                            and added_min >= 0
+                            and added_net == 0
+                        ):
+                            # Entire #![cfg(test)] block was replaced by a balanced block;
+                            # added_lines already covers the replacement.
+                            pass
+                        elif (
+                            pre_open > 0
+                            and post_min >= 0
+                            and added_min >= 0
+                            and added_net >= pre_open
+                        ):
+                            change.cfg_test_inner_anchors.add(hunk_after_line)
+                            skip_inner = added_net - pre_open
+                            if skip_inner > 0:
+                                change.cfg_test_inner_skips[hunk_after_line] = max(
+                                    change.cfg_test_inner_skips.get(hunk_after_line, 0),
+                                    skip_inner,
+                                )
+                        else:
+                            change.cfg_test_inner_anchors.add(hunk_start_line)
+                elif _CFG_TEST_INLINE_RE.search(masked_deleted):
                     change.cfg_test_outer_anchors.add(hunk_start_line)
                     change.cfg_test_outer_anchors.add(hunk_after_line)
         in_hunk = False
         hunk_deleted_lines = []
+        hunk_added_lines = []
 
     for line in diff_text.splitlines():
         if line.startswith("diff --git "):
@@ -1139,6 +1282,8 @@ def parse_git_diff_changes(diff_text: str) -> dict[str, DiffFileChange]:
             continue
         if in_hunk and line.startswith("-"):
             hunk_deleted_lines.append(line[1:])
+        elif in_hunk and line.startswith("+"):
+            hunk_added_lines.append(line[1:])
     _flush_hunk()
     return changes
 
@@ -1371,6 +1516,7 @@ def _scan_diff_files(
             continue
         if not change.full_file and not (
             change.added_lines
+            or change.deletion_anchors
             or change.safety_anchors
             or change.allow_anchors
             or change.cfg_test_outer_anchors
