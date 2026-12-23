@@ -2154,6 +2154,15 @@ class RustHygieneTests(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 self.assertEqual(findings, [("src/nvidia/src/wt_alt.rs", 2, "missing_safety_comment")])
 
+                # 1c-ii. Linked worktree preserves a custom alternate index in target_common_dir.
+                wt_common_alt = main_repo / ".git/wt-review-index"
+                wt_common_alt_env = dict(os.environ, GIT_INDEX_FILE=str(wt_common_alt))
+                subprocess.run(["git", "read-tree", "HEAD"], cwd=wt, env=wt_common_alt_env, check=True)
+                subprocess.run(["git", "add", "src/nvidia/src/wt_alt.rs"], cwd=wt, env=wt_common_alt_env, check=True)
+                rc, findings = run_staged(wt, {"GIT_INDEX_FILE": str(wt_common_alt)})
+                self.assertEqual(rc, 1)
+                self.assertEqual(findings, [("src/nvidia/src/wt_alt.rs", 2, "missing_safety_comment")])
+
                 # 1d. Linked worktree rejects main repo index even WITH GIT_DIR set to wt_git_dir.
                 (wt / "src/nvidia/src/wt_bad.rs").write_text(
                     "pub fn wt_bad(p: *const u32) -> u32 {\n"
@@ -2201,6 +2210,30 @@ class RustHygieneTests(unittest.TestCase):
                     rc, findings = run_staged(nl_repo, {"GIT_INDEX_FILE": str(nl_ext_index)})
                     self.assertEqual(rc, 1)
                     self.assertEqual(findings, [("src/nvidia/src/nl_bad.rs", 2, "missing_safety_comment")])
+
+                    # 2b. POSIX repo directory ending in literal CR preserves matching
+                    # GIT_WORK_TREE and same-repo alternate GIT_INDEX_FILE.
+                    cr_repo = root / "repo\r"
+                    init_repo(cr_repo)
+                    cr_alt_index = root / "cr-alt-index"
+                    (cr_repo / "src/nvidia/src/cr_bad.rs").write_text(
+                        "pub fn cr_bad(p: *const u32) -> u32 {\n"
+                        "    unsafe { *p }\n"
+                        "}\n",
+                        encoding="utf-8",
+                    )
+                    cr_env = dict(os.environ, GIT_INDEX_FILE=str(cr_alt_index))
+                    subprocess.run(["git", "read-tree", "HEAD"], cwd=cr_repo, env=cr_env, check=True)
+                    subprocess.run(["git", "add", "src/nvidia/src/cr_bad.rs"], cwd=cr_repo, env=cr_env, check=True)
+                    rc, findings = run_staged(
+                        cr_repo,
+                        {
+                            "GIT_WORK_TREE": str(cr_repo),
+                            "GIT_INDEX_FILE": str(cr_alt_index),
+                        },
+                    )
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(findings, [("src/nvidia/src/cr_bad.rs", 2, "missing_safety_comment")])
 
                 # 3. Fail closed when --repo-root is not a git repo and GIT_INDEX_FILE is set.
                 non_git_dir = root / "not-a-repo"

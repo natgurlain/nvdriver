@@ -1276,9 +1276,7 @@ def _git_rev_parse_path(
             raise RuntimeError(f"git rev-parse {flag} failed (rc={proc.returncode}): {err}")
         return None
     raw = proc.stdout.decode("utf-8", errors="surrogateescape")
-    if raw.endswith("\r\n"):
-        raw = raw[:-2]
-    elif raw.endswith("\n"):
+    if raw.endswith("\n"):
         raw = raw[:-1]
     if not raw:
         if required:
@@ -1319,10 +1317,18 @@ def _git_repo_env(repo_root: Path) -> dict[str, str]:
     abs_index = Path(os.path.abspath(raw_index))
     resolved_index = abs_index.resolve()
     worktrees_dir = target_common_dir / "worktrees"
+    is_linked_worktree = target_git_dir != target_common_dir
     in_own_git_dir = target_git_dir in resolved_index.parents and not (
-        target_git_dir == target_common_dir and worktrees_dir in resolved_index.parents
+        not is_linked_worktree and worktrees_dir in resolved_index.parents
     )
-    if target_common_dir in resolved_index.parents and not in_own_git_dir:
+    is_foreign_worktree_index = (
+        worktrees_dir in resolved_index.parents and not in_own_git_dir
+    )
+    is_main_default_index = (
+        is_linked_worktree
+        and resolved_index == (target_common_dir / "index").resolve()
+    )
+    if is_foreign_worktree_index or is_main_default_index:
         env.pop("GIT_INDEX_FILE", None)
         return env
 
