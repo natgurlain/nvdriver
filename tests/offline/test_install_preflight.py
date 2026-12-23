@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Portable preflight tests against temporary synthetic kernel/sysfs trees."""
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -25,6 +26,7 @@ class PreflightTest(unittest.TestCase):
         self.build = self.root / "build"
         self.sys = self.root / "sys"
         self.fw = self.root / "firmware"
+        self.etc = self.root / "etc"
 
     def put(self, root, path, data="x"):
         dest = root / path
@@ -36,7 +38,7 @@ class PreflightTest(unittest.TestCase):
         return dest
 
     def report(self, release="6.12-test", which=lambda _: "/fake/tool"):
-        return preflight.collect(release, self.build, self.sys, self.fw, which)
+        return preflight.collect(release, self.build, self.sys, self.fw, which, self.etc)
 
     def prepared(self, config="CONFIG_MODULES=y\nCONFIG_MODVERSIONS=y\n"):
         for name in ("Makefile", "include/generated/autoconf.h", "Module.symvers"):
@@ -417,6 +419,148 @@ class PreflightTest(unittest.TestCase):
     def test_missing_make_is_reported(self):
         result = self.report(which=lambda name: None if name == "make" else "/fake/tool")
         self.assertTrue(any("not found: make" in x for x in result["observed_build_blockers"]))
+
+    def _add_pci_dev(self, bdf, vendor, device="0x2702", cls="0x030000", driver=None, group=None):
+        root = self.sys / "bus/pci/devices" / bdf
+        self.put(root, "vendor", vendor)
+        self.put(root, "device", device)
+        self.put(root, "class", cls)
+        if driver:
+            (root / "driver").symlink_to(self.root / driver)
+        if group is not None:
+            grp_dir = self.sys / "kernel/iommu_groups" / str(group) / "devices"
+            grp_dir.mkdir(parents=True, exist_ok=True)
+            (grp_dir / bdf).symlink_to(root)
+            (root / "iommu_group").symlink_to(self.sys / "kernel/iommu_groups" / str(group))
+
+    def test_iommu_isolated_nvidia_only_group(self):
+        self._add_pci_dev("0000:01:00.0", "0x10de", "0x2702", "0x030000", "nvidia_rs", group=40)
+        self._add_pci_dev("0000:01:00.1", "0x10de", "0x228e", "0x040300", None, group=40)
+        (self.sys / "bus/pci/drivers/vfio-pci").mkdir(parents=True)
+        result = self.report()
+        self.assertEqual(result["vfio"]["iommu_groups_visibility"], "visible")
+        self.assertEqual(result["vfio"]["iommu_group_count"], 1)
+        self.assertTrue(result["vfio"]["vfio_pci_driver_loaded"])
+        gpu = result["pci"]["nvidia_functions"][0]
+        self.assertEqual(gpu["iommu"], {
+            "group": "40",
+            "visibility": "visible",
+            "isolated_nvidia_only": True,
+            "non_nvidia_siblings": [],
+        })
+        self.assertFalse(any("shares IOMMU group" in w for w in result["warnings"]))
+
+    def test_iommu_shared_with_non_nvidia_sibling_warns(self):
+        self._add_pci_dev("0000:01:00.0", "0x10de", "0x2702", "0x030000", "nvidia_rs", group=7)
+        self._add_pci_dev("0000:00:01.0", "0x8086", "0x1901", "0x060400", "pcieport", group=7)
+        result = self.report()
+        self.assertFalse(result["vfio"]["vfio_pci_driver_loaded"])
+        gpu = result["pci"]["nvidia_functions"][0]
+        self.assertEqual(gpu["iommu"], {
+            "group": "7",
+            "visibility": "visible",
+            "isolated_nvidia_only": False,
+            "non_nvidia_siblings": ["0000:00:01.0"],
+        })
+        self.assertTrue(any("0000:01:00.0 shares IOMMU group 7" in w for w in result["warnings"]))
+
+    def test_iommu_unreadable_sibling_vendor_is_unverified(self):
+        self._add_pci_dev("0000:01:00.0", "0x10de", "0x2702", "0x030000", None, group=12)
+        sib = self.sys / "bus/pci/devices/0000:00:02.0"
+        sib.mkdir(parents=True)
+        (self.sys / "kernel/iommu_groups/12/devices/0000:00:02.0").symlink_to(sib)
+        result = self.report()
+        gpu = result["pci"]["nvidia_functions"][0]
+        self.assertIsNone(gpu["iommu"]["isolated_nvidia_only"])
+        self.assertEqual(gpu["iommu"]["non_nvidia_siblings"], [])
+        self.assertFalse(any("shares IOMMU group" in w for w in result["warnings"]))
+
+    def test_iommu_missing_warns_only_with_nvidia_gpus(self):
+        self.assertFalse(any("IOMMU groups are not visible" in w for w in self.report()["warnings"]))
+        self._add_pci_dev("0000:01:00.0", "0x10de")
+        result = self.report()
+        self.assertEqual(result["vfio"]["iommu_groups_visibility"], "missing")
+        self.assertIsNone(result["vfio"]["iommu_group_count"])
+        self.assertTrue(any("IOMMU groups are not visible" in w for w in result["warnings"]))
+
+    def test_boot_policy_modes_and_secret_redaction(self):
+        self.assertEqual(self.report()["boot_policy"]["mode"], "unconfigured")
+
+        # Comments only do not trigger blacklist or autoload.
+        self.put(self.etc, "modprobe.d/nvdriver.conf",
+                 "# blacklist nvidia\n# install nvidia /bin/false\noptions nvidia_rs secret_tok=/private/tok\n")
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "options_only")
+        self.assertFalse(res["boot_policy"]["blacklists_stock_nvidia"])
+        self.assertFalse(res["boot_policy"]["autoloads_nvidia_rs"])
+        self.assertNotIn("/private/tok", json.dumps(res))
+
+        # Half-applied: blacklist without modules-load.
+        self.put(self.etc, "modprobe.d/nvdriver.conf", "blacklist nvidia\noptions nvidia_rs runtime_engines=1\n")
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "half_applied")
+        self.assertTrue(any("half-applied" in w for w in res["warnings"]))
+        self.assertTrue(any("blacklisted" in w for w in res["warnings"]))
+
+        # Full autoload: blacklist + modules-load.
+        self.put(self.etc, "modules-load.d/nvdriver.conf", "# comment\nnvidia_rs\n")
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "autoload")
+        self.assertFalse(any("half-applied" in w for w in res["warnings"]))
+        self.assertTrue(any("blacklisted" in w for w in res["warnings"]))
+
+        # Half-applied reverse: modules-load without blacklist.
+        self.put(self.etc, "modprobe.d/nvdriver.conf", "options nvidia_rs runtime_engines=1\n")
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "half_applied")
+
+        # External blacklist under arbitrary *.conf name (including /usr/bin/false and hyphenated names).
+        (self.etc / "modules-load.d/nvdriver.conf").unlink()
+        self.put(self.etc, "modprobe.d/50-blacklist-nvidia.conf", "install nvidia /usr/bin/false\n")
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "stock_blacklisted_external")
+        self.assertTrue(res["boot_policy"]["blacklists_stock_nvidia"])
+
+        # Hyphenated module name in modules-load.d/*.conf counts as autoload.
+        (self.etc / "modprobe.d/50-blacklist-nvidia.conf").unlink()
+        self.put(self.etc, "modules-load.d/nvidia-rs.conf", "nvidia-rs\n")
+        res = self.report()
+        self.assertTrue(res["boot_policy"]["autoloads_nvidia_rs"])
+        self.assertEqual(res["boot_policy"]["mode"], "half_applied")
+
+    def test_boot_policy_permission_error_is_inaccessible(self):
+        path = self.put(self.etc, "modprobe.d/nvdriver.conf", "options nvidia_rs runtime_engines=1\n")
+        original = Path.read_text
+        def read_text(self_path, *args, **kwargs):
+            if self_path == path:
+                raise PermissionError("denied")
+            return original(self_path, *args, **kwargs)
+        with mock.patch.object(Path, "read_text", read_text):
+            res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertEqual(res["boot_policy"]["files"]["modprobe.d/nvdriver.conf"]["state"], "inaccessible")
+        self.assertTrue(any("conflict check is unverified" in w for w in res["warnings"]))
+
+    def test_summary_cli_output(self):
+        self.prepared()
+        self._add_pci_dev("0000:01:00.0", "0x10de", "0x2702", "0x030000", "nvidia_rs", group=40)
+        self.put(self.etc, "modprobe.d/nvdriver.conf", "options nvidia_rs runtime_engines=1\n")
+        sample = self.report()
+        buf = io.StringIO()
+        with mock.patch.object(preflight, "collect", return_value=sample), \
+                mock.patch("sys.stdout", buf):
+            preflight.main(["--summary", "--kernel-release", "6.12-test"])
+        out = buf.getvalue()
+        self.assertIn("Kernel: running=", out)
+        self.assertIn("Secure Boot:", out)
+        self.assertIn("VFIO/IOMMU: groups=1", out)
+        self.assertIn("0000:01:00.0 device=0x2702 driver=nvidia_rs iommu_group=40 (nvidia-only)", out)
+        self.assertIn("Boot Policy: mode=options_only", out)
+        self.assertIn("Firmware: 0 inventoried file(s)", out)
+        self.assertIn("Observed Build Blockers (0):", out)
+        self.assertIn("Warnings (", out)
+        self.assertIn("Scope:", out)
+        self.assertNotIn("{", out)
 
 
 if __name__ == "__main__":

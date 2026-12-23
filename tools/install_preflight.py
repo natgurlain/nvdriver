@@ -8,6 +8,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import stat
 
 EFI_GLOBAL = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
 KERNEL_FLAGS = (
@@ -135,6 +136,179 @@ def secure_boot(sys_root):
     return {"state": "unknown", "source": "unexpected EFI variable format"}
 
 
+def pci_iommu_group(entry, sys_root):
+    group_link = entry / "iommu_group"
+    try:
+        group = group_link.readlink().name
+    except FileNotFoundError:
+        return {"group": None, "visibility": "missing",
+                "isolated_nvidia_only": None, "non_nvidia_siblings": []}
+    except PermissionError:
+        return {"group": None, "visibility": "inaccessible",
+                "isolated_nvidia_only": None, "non_nvidia_siblings": []}
+    except OSError:
+        return {"group": None, "visibility": "unavailable",
+                "isolated_nvidia_only": None, "non_nvidia_siblings": []}
+    if not re.fullmatch(r"[0-9]+", group):
+        return {"group": None, "visibility": "unavailable",
+                "isolated_nvidia_only": None, "non_nvidia_siblings": []}
+    siblings, visibility = directory_entries(sys_root / "kernel/iommu_groups" / group / "devices")
+    if visibility != "visible":
+        return {"group": group, "visibility": visibility,
+                "isolated_nvidia_only": None, "non_nvidia_siblings": []}
+    non_nvidia = []
+    unidentified = False
+    for sibling in siblings:
+        vendor = read_text(sys_root / "bus/pci/devices" / sibling.name / "vendor")
+        if vendor is None:
+            unidentified = True
+        elif vendor != "0x10de":
+            non_nvidia.append(sibling.name)
+    non_nvidia.sort()
+    if non_nvidia:
+        isolated = False
+    elif unidentified or not siblings:
+        isolated = None
+    else:
+        isolated = True
+    return {"group": group, "visibility": visibility,
+            "isolated_nvidia_only": isolated, "non_nvidia_siblings": non_nvidia}
+
+
+def vfio_status(sys_root):
+    groups, visibility = directory_entries(sys_root / "kernel/iommu_groups")
+    group_count = len(groups) if visibility == "visible" else None
+    driver_path = sys_root / "bus/pci/drivers/vfio-pci"
+    try:
+        st = os.stat(driver_path)
+        driver_loaded = stat.S_ISDIR(st.st_mode)
+    except FileNotFoundError:
+        driver_loaded = False
+    except OSError:
+        driver_loaded = None
+    return {
+        "iommu_groups_visibility": visibility,
+        "iommu_group_count": group_count,
+        "vfio_pci_driver_loaded": driver_loaded,
+    }
+
+
+def _read_policy_file(path):
+    try:
+        data = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return "missing", ""
+    except PermissionError:
+        return "inaccessible", ""
+    except UnicodeError:
+        return "invalid_encoding", ""
+    except OSError:
+        return "unavailable", ""
+    return "readable", data
+
+
+def _parse_modprobe_file(path):
+    state, data = _read_policy_file(path)
+    blacklists = False
+    has_options = False
+    if state == "readable":
+        for raw in data.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            if len(parts) >= 2:
+                mod = parts[1].replace("-", "_")
+                if parts[0] == "blacklist" and mod == "nvidia":
+                    blacklists = True
+                elif parts[0] == "install" and mod == "nvidia" and len(parts) >= 3:
+                    blacklists = True
+                elif parts[0] == "options" and mod == "nvidia_rs":
+                    has_options = True
+    return {
+        "state": state,
+        "blacklists_stock_nvidia": blacklists,
+        "has_nvidia_rs_options": has_options,
+    }
+
+
+def _parse_modules_load_file(path):
+    state, data = _read_policy_file(path)
+    autoloads = False
+    if state == "readable":
+        for raw in data.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.replace("-", "_") == "nvidia_rs":
+                autoloads = True
+    return {
+        "state": state,
+        "autoloads_nvidia_rs": autoloads,
+    }
+
+
+def boot_policy(etc_root):
+    files = {}
+    dir_states = {}
+    nv_bl = False
+    ext_bl = False
+    auto = False
+    opts = False
+
+    modprobe_dir = etc_root / "modprobe.d"
+    mp_entries, mp_vis = directory_entries(modprobe_dir)
+    dir_states["modprobe.d"] = mp_vis
+    if mp_vis == "visible":
+        for entry in mp_entries:
+            if not entry.name.endswith(".conf"):
+                continue
+            parsed = _parse_modprobe_file(entry)
+            files[f"modprobe.d/{entry.name}"] = parsed
+            if entry.name == "nvdriver.conf":
+                nv_bl = parsed["blacklists_stock_nvidia"]
+                opts = parsed["has_nvidia_rs_options"]
+            elif parsed["blacklists_stock_nvidia"]:
+                ext_bl = True
+            if parsed["has_nvidia_rs_options"]:
+                opts = True
+
+    ml_dir = etc_root / "modules-load.d"
+    ml_entries, ml_vis = directory_entries(ml_dir)
+    dir_states["modules-load.d"] = ml_vis
+    if ml_vis == "visible":
+        for entry in ml_entries:
+            if not entry.name.endswith(".conf"):
+                continue
+            parsed = _parse_modules_load_file(entry)
+            files[f"modules-load.d/{entry.name}"] = parsed
+            if parsed["autoloads_nvidia_rs"]:
+                auto = True
+
+    bad_dir = any(s not in ("visible", "missing") for s in dir_states.values())
+    bad_file = any(e["state"] not in ("readable", "missing") for e in files.values())
+    if bad_dir or bad_file:
+        mode = "unverified"
+    elif auto != nv_bl:
+        mode = "half_applied"
+    elif auto and nv_bl:
+        mode = "autoload"
+    elif ext_bl:
+        mode = "stock_blacklisted_external"
+    elif opts:
+        mode = "options_only"
+    else:
+        mode = "unconfigured"
+    return {
+        "mode": mode,
+        "blacklists_stock_nvidia": nv_bl or ext_bl,
+        "autoloads_nvidia_rs": auto,
+        "has_nvidia_rs_options": opts,
+        "directories": dir_states,
+        "files": files,
+    }
+
+
 def pci_devices(sys_root):
     entries, visibility = directory_entries(sys_root / "bus/pci/devices")
     devices = []
@@ -161,6 +335,7 @@ def pci_devices(sys_root):
             "display_or_accelerator": (pci_class.startswith(("0x03", "0x12"))
                                        if pci_class is not None else None),
             "boot_vga": read_text(entry / "boot_vga"),
+            "iommu": pci_iommu_group(entry, sys_root),
         })
     return {"visibility": visibility, "nvidia_functions": devices,
             "unidentified_functions": unidentified,
@@ -266,7 +441,8 @@ def select_kernel_output(release, explicit=None, environ=None):
 
 
 def collect(release, output, sys_root=Path("/sys"),
-            firmware_root=Path("/lib/firmware"), which=shutil.which):
+            firmware_root=Path("/lib/firmware"), which=shutil.which,
+            etc_root=Path("/etc")):
     files = {name: (file_state(output / name) if output is not None else "unverified") for name in (
         "Makefile", ".config", "include/config/auto.conf",
         "include/generated/autoconf.h", "include/config/kernel.release", "Module.symvers",
@@ -339,6 +515,38 @@ def collect(release, output, sys_root=Path("/sys"),
         warnings.append("Stock NVIDIA owns PCI functions; assess active desktop/workloads before replacement")
     if not pci["identification_complete"]:
         warnings.append("PCI enumeration incomplete; GPU ownership unverified")
+    vfio = vfio_status(sys_root)
+    if pci["nvidia_functions"]:
+        if vfio["iommu_groups_visibility"] != "visible":
+            warnings.append("IOMMU groups are not visible; VFIO VM testing is unavailable")
+        elif not vfio["iommu_group_count"]:
+            warnings.append("IOMMU groups directory is empty; VFIO VM testing is unavailable")
+    for dev in pci["nvidia_functions"]:
+        iommu = dev["iommu"]
+        if dev["display_or_accelerator"] is not True:
+            continue
+        if iommu["isolated_nvidia_only"] is False:
+            warnings.append(
+                f"NVIDIA GPU {dev['bdf']} shares IOMMU group {iommu['group']} "
+                "with non-NVIDIA devices; VFIO passthrough requires group isolation"
+            )
+        elif iommu["visibility"] != "visible" or iommu["isolated_nvidia_only"] is None:
+            warnings.append(
+                f"NVIDIA GPU {dev['bdf']} IOMMU group isolation could not be verified"
+            )
+    policy = boot_policy(etc_root)
+    if policy["mode"] == "unverified":
+        warnings.append("Boot/modprobe policy could not be completely read; conflict check is unverified")
+    if policy["mode"] == "half_applied":
+        warnings.append(
+            "/etc/modprobe.d/nvdriver.conf and /etc/modules-load.d/nvdriver.conf "
+            "disagree (half-applied autoload/trial config)"
+        )
+    if policy["blacklists_stock_nvidia"]:
+        warnings.append(
+            "Stock nvidia is blacklisted in /etc/modprobe.d; GRUB stock fallback "
+            "will not load stock until removed and initramfs rebuilt"
+        )
     firmware = firmware_inventory(firmware_root, release)
     if any(state in ("inaccessible", "unavailable")
            for state in firmware["visibility"].values()):
@@ -358,10 +566,73 @@ def collect(release, output, sys_root=Path("/sys"),
         "secure_boot": sb,
         "runtime_lockdown": read_text(sys_root / "kernel/security/lockdown"),
         "runtime_signature_enforcement": read_text(sys_root / "module/module/parameters/sig_enforce"),
-        "pci": pci, "firmware": firmware,
+        "pci": pci, "vfio": vfio, "boot_policy": policy, "firmware": firmware,
         "observed_build_blockers": missing, "warnings": warnings,
         "scope": "Advisory checks only; no build, module load, GPU operations or compatibility verdict. Command presence is not toolchain validation.",
     }
+
+
+def format_summary(report):
+    lines = []
+    target = report.get("target_kernel", "unknown")
+    running = report.get("running_kernel", "unknown")
+    arch = report.get("host_architecture", "unknown")
+    lines.append(f"Kernel: running={running} target={target} arch={arch}")
+
+    sb = report.get("secure_boot", {})
+    lines.append(f"Secure Boot: {sb.get('state', 'unknown')}")
+
+    vfio = report.get("vfio", {})
+    grp_count = vfio.get("iommu_group_count")
+    grp_text = str(grp_count) if grp_count is not None else vfio.get("iommu_groups_visibility", "unknown")
+    vfio_drv = vfio.get("vfio_pci_driver_loaded")
+    vfio_drv_text = "loaded" if vfio_drv is True else ("not loaded" if vfio_drv is False else "unknown")
+    lines.append(f"VFIO/IOMMU: groups={grp_text} vfio-pci={vfio_drv_text}")
+
+    pci = report.get("pci", {})
+    funcs = pci.get("nvidia_functions", [])
+    lines.append(f"NVIDIA PCI Functions ({len(funcs)}):")
+    for dev in funcs:
+        iommu = dev.get("iommu", {})
+        group = iommu.get("group")
+        iso = iommu.get("isolated_nvidia_only")
+        if group is None:
+            iommu_text = f"iommu={iommu.get('visibility', 'unknown')}"
+        elif iso is True:
+            iommu_text = f"iommu_group={group} (nvidia-only)"
+        elif iso is False:
+            siblings = ",".join(iommu.get("non_nvidia_siblings", []))
+            iommu_text = f"iommu_group={group} (shared with {siblings})"
+        else:
+            iommu_text = f"iommu_group={group} (isolation unverified)"
+        lines.append(
+            f"  - {dev.get('bdf', '?')} device={dev.get('device') or '?'} "
+            f"driver={dev.get('driver', '?')} {iommu_text}"
+        )
+
+    policy = report.get("boot_policy", {})
+    lines.append(
+        f"Boot Policy: mode={policy.get('mode', 'unknown')} "
+        f"blacklists_stock={policy.get('blacklists_stock_nvidia', False)} "
+        f"autoloads_nvidia_rs={policy.get('autoloads_nvidia_rs', False)}"
+    )
+
+    fw = report.get("firmware", {})
+    lines.append(f"Firmware: {len(fw.get('files', []))} inventoried file(s)")
+
+    blockers = report.get("observed_build_blockers", [])
+    lines.append(f"Observed Build Blockers ({len(blockers)}):")
+    for item in blockers:
+        lines.append(f"  - {item}")
+
+    warnings = report.get("warnings", [])
+    lines.append(f"Warnings ({len(warnings)}):")
+    for item in warnings:
+        lines.append(f"  - {item}")
+
+    if "scope" in report:
+        lines.append(f"Scope: {report['scope']}")
+    return "\n".join(lines)
 
 
 def main(argv=None):
@@ -369,9 +640,15 @@ def main(argv=None):
     parser.add_argument("--kernel-release", default=os.environ.get("KERNEL_UNAME", platform.release()))
     parser.add_argument("--kernel-output",
                         help="Prepared kernel build tree; defaults to Makefile-style environment or /lib/modules/<release>/build")
+    parser.add_argument("--summary", action="store_true",
+                        help="Print a human-readable summary instead of JSON")
     args = parser.parse_args(argv)
     output = select_kernel_output(args.kernel_release, args.kernel_output)
-    print(json.dumps(collect(args.kernel_release, output), indent=2))
+    report = collect(args.kernel_release, output)
+    if args.summary:
+        print(format_summary(report))
+    else:
+        print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":
