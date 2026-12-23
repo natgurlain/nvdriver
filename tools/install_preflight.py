@@ -207,27 +207,59 @@ def _read_policy_file(path):
     return "readable", data
 
 
+def _iter_modprobe_logical_lines(data):
+    """Join modprobe.d(5) backslash-continued physical lines before skipping comments."""
+    buf = []
+    for raw in data.split("\n"):
+        line = raw[:-1] if raw.endswith("\r") else raw
+        trailing_bs = len(line) - len(line.rstrip("\\"))
+        if trailing_bs % 2 == 1:
+            buf.append(line[:-1])
+            continue
+        if buf:
+            buf.append(line)
+            logical = "".join(buf)
+            buf.clear()
+        else:
+            logical = line
+        stripped = logical.strip()
+        if stripped and not stripped.startswith("#"):
+            yield stripped
+    if buf:
+        stripped = "".join(buf).strip()
+        if stripped and not stripped.startswith("#"):
+            yield stripped
+
+
 def _parse_modprobe_file(path):
     state, data = _read_policy_file(path)
-    blacklists = False
+    has_blacklist = False
+    has_blocking_install = False
+    has_unverified_install = False
     has_options = False
     if state == "readable":
-        for raw in data.splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
+        for line in _iter_modprobe_logical_lines(data):
             parts = line.split()
             if len(parts) >= 2:
                 mod = parts[1].replace("-", "_")
                 if parts[0] == "blacklist" and mod == "nvidia":
-                    blacklists = True
+                    has_blacklist = True
                 elif parts[0] == "install" and mod == "nvidia" and len(parts) >= 3:
-                    blacklists = True
+                    cmd = parts[2:]
+                    if len(cmd) == 1 and cmd[0] in (
+                        "/bin/false", "/usr/bin/false", "/bin/true", "/usr/bin/true"
+                    ):
+                        has_blocking_install = True
+                    else:
+                        has_unverified_install = True
                 elif parts[0] == "options" and mod == "nvidia_rs":
                     has_options = True
     return {
         "state": state,
-        "blacklists_stock_nvidia": blacklists,
+        "has_blacklist_nvidia": has_blacklist,
+        "has_blocking_install_override": has_blocking_install,
+        "has_unverified_install_override": has_unverified_install,
+        "blacklists_stock_nvidia": has_blacklist or has_blocking_install,
         "has_nvidia_rs_options": has_options,
     }
 
@@ -253,6 +285,9 @@ def boot_policy(etc_root):
     dir_states = {}
     nv_bl = False
     ext_bl = False
+    has_blacklist = False
+    has_blocking_install = False
+    has_unverified_install = False
     auto = False
     opts = False
 
@@ -267,9 +302,14 @@ def boot_policy(etc_root):
             files[f"modprobe.d/{entry.name}"] = parsed
             if entry.name == "nvdriver.conf":
                 nv_bl = parsed["blacklists_stock_nvidia"]
-                opts = parsed["has_nvidia_rs_options"]
             elif parsed["blacklists_stock_nvidia"]:
                 ext_bl = True
+            if parsed["has_blacklist_nvidia"]:
+                has_blacklist = True
+            if parsed["has_blocking_install_override"]:
+                has_blocking_install = True
+            if parsed["has_unverified_install_override"]:
+                has_unverified_install = True
             if parsed["has_nvidia_rs_options"]:
                 opts = True
 
@@ -287,9 +327,10 @@ def boot_policy(etc_root):
 
     bad_dir = any(s not in ("visible", "missing") for s in dir_states.values())
     bad_file = any(e["state"] not in ("readable", "missing") for e in files.values())
-    if bad_dir or bad_file:
+    half_applied = not (bad_dir or bad_file) and auto != nv_bl
+    if bad_dir or bad_file or has_unverified_install:
         mode = "unverified"
-    elif auto != nv_bl:
+    elif half_applied:
         mode = "half_applied"
     elif auto and nv_bl:
         mode = "autoload"
@@ -301,9 +342,14 @@ def boot_policy(etc_root):
         mode = "unconfigured"
     return {
         "mode": mode,
+        "half_applied": half_applied,
+        "has_blacklist_nvidia": has_blacklist,
+        "has_blocking_install_override": has_blocking_install,
+        "has_unverified_install_override": has_unverified_install,
         "blacklists_stock_nvidia": nv_bl or ext_bl,
         "autoloads_nvidia_rs": auto,
         "has_nvidia_rs_options": opts,
+        "unreadable": bad_dir or bad_file,
         "directories": dir_states,
         "files": files,
     }
@@ -535,17 +581,27 @@ def collect(release, output, sys_root=Path("/sys"),
                 f"NVIDIA GPU {dev['bdf']} IOMMU group isolation could not be verified"
             )
     policy = boot_policy(etc_root)
-    if policy["mode"] == "unverified":
+    if policy["unreadable"]:
         warnings.append("Boot/modprobe policy could not be completely read; conflict check is unverified")
-    if policy["mode"] == "half_applied":
+    if policy["half_applied"]:
         warnings.append(
             "/etc/modprobe.d/nvdriver.conf and /etc/modules-load.d/nvdriver.conf "
             "disagree (half-applied autoload/trial config)"
         )
-    if policy["blacklists_stock_nvidia"]:
+    if policy["has_blocking_install_override"]:
         warnings.append(
-            "Stock nvidia is blacklisted in /etc/modprobe.d; GRUB stock fallback "
-            "will not load stock until removed and initramfs rebuilt"
+            "Blocking install override for nvidia found in /etc/modprobe.d; "
+            "GRUB/initramfs stock fallback is unverified and may fail until removed and initramfs rebuilt"
+        )
+    if policy["has_blacklist_nvidia"]:
+        warnings.append(
+            "Plain blacklist directive for nvidia found in /etc/modprobe.d "
+            "(suppresses alias autoload); GRUB/initramfs stock fallback is unverified"
+        )
+    if policy["has_unverified_install_override"]:
+        warnings.append(
+            "Unverified install override for nvidia found in /etc/modprobe.d "
+            "(command not evaluated or disclosed); GRUB/initramfs stock fallback is unverified"
         )
     firmware = firmware_inventory(firmware_root, release)
     if any(state in ("inaccessible", "unavailable")

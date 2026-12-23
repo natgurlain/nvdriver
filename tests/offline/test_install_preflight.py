@@ -499,27 +499,32 @@ class PreflightTest(unittest.TestCase):
         self.put(self.etc, "modprobe.d/nvdriver.conf", "blacklist nvidia\noptions nvidia_rs runtime_engines=1\n")
         res = self.report()
         self.assertEqual(res["boot_policy"]["mode"], "half_applied")
+        self.assertTrue(res["boot_policy"]["has_blacklist_nvidia"])
+        self.assertFalse(res["boot_policy"]["has_blocking_install_override"])
         self.assertTrue(any("half-applied" in w for w in res["warnings"]))
-        self.assertTrue(any("blacklisted" in w for w in res["warnings"]))
+        self.assertTrue(any("Plain blacklist directive for nvidia" in w and "unverified" in w for w in res["warnings"]))
 
         # Full autoload: blacklist + modules-load.
         self.put(self.etc, "modules-load.d/nvdriver.conf", "# comment\nnvidia_rs\n")
         res = self.report()
         self.assertEqual(res["boot_policy"]["mode"], "autoload")
         self.assertFalse(any("half-applied" in w for w in res["warnings"]))
-        self.assertTrue(any("blacklisted" in w for w in res["warnings"]))
+        self.assertTrue(any("Plain blacklist directive for nvidia" in w for w in res["warnings"]))
 
         # Half-applied reverse: modules-load without blacklist.
         self.put(self.etc, "modprobe.d/nvdriver.conf", "options nvidia_rs runtime_engines=1\n")
         res = self.report()
         self.assertEqual(res["boot_policy"]["mode"], "half_applied")
 
-        # External blacklist under arbitrary *.conf name (including /usr/bin/false and hyphenated names).
+        # External blocking override under arbitrary *.conf name (/usr/bin/false).
         (self.etc / "modules-load.d/nvdriver.conf").unlink()
         self.put(self.etc, "modprobe.d/50-blacklist-nvidia.conf", "install nvidia /usr/bin/false\n")
         res = self.report()
         self.assertEqual(res["boot_policy"]["mode"], "stock_blacklisted_external")
         self.assertTrue(res["boot_policy"]["blacklists_stock_nvidia"])
+        self.assertTrue(res["boot_policy"]["has_blocking_install_override"])
+        self.assertFalse(res["boot_policy"]["has_blacklist_nvidia"])
+        self.assertTrue(any("Blocking install override for nvidia" in w and "unverified" in w for w in res["warnings"]))
 
         # Hyphenated module name in modules-load.d/*.conf counts as autoload.
         (self.etc / "modprobe.d/50-blacklist-nvidia.conf").unlink()
@@ -540,6 +545,69 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual(res["boot_policy"]["mode"], "unverified")
         self.assertEqual(res["boot_policy"]["files"]["modprobe.d/nvdriver.conf"]["state"], "inaccessible")
         self.assertTrue(any("conflict check is unverified" in w for w in res["warnings"]))
+
+    def test_boot_policy_continuations_unverified_install_and_option_accumulation(self):
+        # Earlier file options must not be reset by a comment-only nvdriver.conf.
+        self.put(self.etc, "modprobe.d/50-custom.conf", "options \\\n  nvidia_rs runtime_engines=1\n")
+        self.put(self.etc, "modprobe.d/nvdriver.conf", "# comment only\n")
+        res = self.report()
+        self.assertTrue(res["boot_policy"]["has_nvidia_rs_options"])
+        self.assertEqual(res["boot_policy"]["mode"], "options_only")
+
+        # Backslash-continued blacklist and install directives; comment continuation absorbs next line;
+        # escaped double backslash does NOT continue onto the next line.
+        self.put(
+            self.etc,
+            "modprobe.d/60-cont.conf",
+            "# comment \\\n"
+            "blacklist nvidia\n"
+            "options nvidia_rs foo=\\\\\n"
+            "blacklist \\\n"
+            "  nvidia\n"
+            "install \\\n"
+            "  nvidia \\\n"
+            "  /bin/false\n",
+        )
+        res = self.report()
+        self.assertTrue(res["boot_policy"]["has_blacklist_nvidia"])
+        self.assertTrue(res["boot_policy"]["has_blocking_install_override"])
+        self.assertTrue(res["boot_policy"]["blacklists_stock_nvidia"])
+
+        # Comment continuation must swallow the following line when no other blacklist exists.
+        (self.etc / "modprobe.d/60-cont.conf").unlink()
+        self.put(self.etc, "modprobe.d/61-comment-cont.conf", "# comment \\\nblacklist nvidia\n")
+        res = self.report()
+        self.assertFalse(res["boot_policy"]["blacklists_stock_nvidia"])
+
+        # Non-blocking install hook (e.g. --ignore-install) is unverified, not a blacklist,
+        # and its command text is never disclosed in JSON or --summary output.
+        (self.etc / "modprobe.d/61-comment-cont.conf").unlink()
+        self.put(
+            self.etc,
+            "modprobe.d/70-hook.conf",
+            "install nvidia /sbin/modprobe --ignore-install nvidia\n",
+        )
+        res = self.report()
+        self.assertFalse(res["boot_policy"]["blacklists_stock_nvidia"])
+        self.assertFalse(res["boot_policy"]["has_blocking_install_override"])
+        self.assertTrue(res["boot_policy"]["has_unverified_install_override"])
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertFalse(res["boot_policy"]["unreadable"])
+        self.assertTrue(any("Unverified install override for nvidia" in w for w in res["warnings"]))
+        self.assertFalse(any("could not be completely read" in w for w in res["warnings"]))
+        dumped = json.dumps(res)
+        summary = preflight.format_summary(res)
+        for secret in ("/sbin/modprobe", "--ignore-install"):
+            self.assertNotIn(secret, dumped)
+            self.assertNotIn(secret, summary)
+
+        # Unverified install hook in another file must not hide half_applied warning.
+        self.put(self.etc, "modprobe.d/nvdriver.conf", "blacklist nvidia\n")
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertTrue(res["boot_policy"]["half_applied"])
+        self.assertTrue(any("half-applied" in w for w in res["warnings"]))
+        self.assertTrue(any("Unverified install override for nvidia" in w for w in res["warnings"]))
 
     def test_summary_cli_output(self):
         self.prepared()
