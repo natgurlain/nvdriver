@@ -83,6 +83,36 @@ class RustHygieneTests(unittest.TestCase):
         field_findings = hygiene.scan_source("src/nvidia/src/a.rs", field_cfg_test)
         self.assertEqual([(f.line, f.check) for f in field_findings], [(6, "fill")])
 
+        generic_cfg_test = (
+            "#[cfg(test)]\n"
+            "fn helper<T, U>(a: &mut [u8]) where T: Copy, U: Copy {\n"
+            "    a.fill(0);\n"
+            "}\n"
+            "pub struct Foo<A, B> { _a: A, _b: B }\n"
+            "pub struct S {\n"
+            "    #[cfg(test)]\n"
+            "    pub field: Foo<u32, u64>,\n"
+            "    pub ok: u32,\n"
+            "}\n"
+            "#[cfg(test)]\n"
+            "const X: bool = 1 < 2;\n"
+            "pub fn prod(p: *const u32) -> u32 { unsafe { *p } }\n"
+        )
+        generic_findings = hygiene.scan_source("src/nvidia/src/a.rs", generic_cfg_test)
+        self.assertEqual([(f.line, f.check) for f in generic_findings], [(13, "missing_safety_comment")])
+
+        match_guard_cfg_test = (
+            "pub fn f(x: i32, a: i32, b: i32, p: *const u32) -> u32 {\n"
+            "    match x {\n"
+            "        #[cfg(test)]\n"
+            "        _ if a < b => 1,\n"
+            "        _ => unsafe { *p },\n"
+            "    }\n"
+            "}\n"
+        )
+        mg_findings = hygiene.scan_source("src/nvidia/src/a.rs", match_guard_cfg_test)
+        self.assertEqual([(f.line, f.check) for f in mg_findings], [(5, "missing_safety_comment")])
+
     def test_banned_patterns_and_suppressions(self):
         bad_src = (
             "fn f(a: &mut [u8], b: &[u8], s: &str) {\n"
@@ -133,13 +163,21 @@ class RustHygieneTests(unittest.TestCase):
         one = 'unsafe extern "C" { fn foo(); }\n'
         self.assertEqual(hygiene.scan_source("src/nvidia/kernel/a.rs", one, rule="banned"), [])
 
-        two = (
-            'unsafe extern "C" { fn foo(); }\n'
-            "pub fn f() {}\n"
-            'unsafe extern "C" { fn bar(); }\n'
+        separate_mods = (
+            'mod a {\n    unsafe extern "C" { fn foo(); }\n}\n'
+            'mod b {\n    unsafe extern "C" { fn bar(); }\n}\n'
         )
-        findings = hygiene.scan_source("src/nvidia/kernel/a.rs", two, rule="banned")
-        self.assertEqual([(f.line, f.check) for f in findings], [(3, "repeated_extern_c")])
+        self.assertEqual(
+            hygiene.scan_source("src/nvidia/kernel/a.rs", separate_mods, rule="banned"), []
+        )
+
+        two_in_mod = (
+            'mod a {\n    unsafe extern "C" { fn foo(); }\n'
+            "    pub fn f() {}\n"
+            '    unsafe extern "C" { fn bar(); }\n}\n'
+        )
+        findings = hygiene.scan_source("src/nvidia/kernel/a.rs", two_in_mod, rule="banned")
+        self.assertEqual([(f.line, f.check) for f in findings], [(4, "repeated_extern_c")])
 
     def test_safety_comment_rules(self):
         src = (
@@ -154,6 +192,12 @@ class RustHygieneTests(unittest.TestCase):
             "}\n"
             "pub fn ok_inline(p: *const u32) -> u32 {\n"
             "    /* SAFETY: valid pointer */ unsafe { *p }\n"
+            "}\n"
+            "pub fn ok_inline_multi(p: *const u32) -> u32 {\n"
+            "    /* SAFETY: valid pointer */ /* extra note */ unsafe { *p }\n"
+            "}\n"
+            "pub fn bad_inline_gap(p: *const u32) -> u32 {\n"
+            "    /* SAFETY: stale */ let _x = 1; unsafe { *p }\n"
             "}\n"
             "pub fn bad_empty(p: *const u32) -> u32 {\n"
             "    // SAFETY:\n"
@@ -173,9 +217,10 @@ class RustHygieneTests(unittest.TestCase):
         self.assertEqual(
             [(f.line, f.check) for f in findings],
             [
-                (15, "missing_safety_comment"),
-                (20, "missing_safety_comment"),
-                (23, "missing_safety_comment"),
+                (17, "missing_safety_comment"),
+                (21, "missing_safety_comment"),
+                (26, "missing_safety_comment"),
+                (29, "missing_safety_comment"),
             ],
         )
 
@@ -290,6 +335,95 @@ class RustHygieneTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as ctx:
             hygiene.main(["--diff-base", "--stat"])
         self.assertEqual(ctx.exception.code, 2)
+
+    def test_multiline_banned_and_git_quoted_paths(self):
+        src = (
+            "pub fn f(value: &str) {\n"
+            "    let _ = value ==\n"
+            '        "name";\n'
+            '    match value {\n'
+            '        "foo"\n'
+            "        => {},\n"
+            "        _ => {},\n"
+            "    }\n"
+            "}\n"
+        )
+        findings = hygiene.scan_source("src/nvidia/src/a.rs", src, rule="banned")
+        self.assertEqual(
+            [(f.line, f.check) for f in findings],
+            [(2, "str_eq"), (5, "str_match")],
+        )
+        # Adding only the second line in a diff still catches the multiline match.
+        line3_only = hygiene.scan_source("src/nvidia/src/a.rs", src, rule="banned", only_lines={3})
+        self.assertEqual([(f.line, f.check) for f in line3_only], [(2, "str_eq")])
+
+        quoted_diff = (
+            '+++ "b/src/nvidia/src/\\303\\251.rs"\n'
+            "@@ -0,0 +1,2 @@\n"
+            "+line1\n"
+            "+line2\n"
+        )
+        self.assertEqual(
+            hygiene.parse_git_diff_added_lines(quoted_diff),
+            {"src/nvidia/src/é.rs": {1, 2}},
+        )
+
+    def test_staged_reads_index_not_worktree_and_missing_explicit_paths(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            target = repo / "src/nvidia/src/sample.rs"
+            target.parent.mkdir(parents=True)
+            target.write_text("pub fn init() {}\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
+
+            # (a) Stage bad unsafe block, then fix it only in worktree -> --staged must still fail.
+            target.write_text(
+                "pub fn bad(p: *const u32) -> u32 {\n    unsafe { *p }\n}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            target.write_text(
+                "pub fn bad(p: *const u32) -> u32 {\n"
+                "    // SAFETY: fixed only in worktree.\n"
+                "    unsafe { *p }\n}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(repo), "--staged"]), 1
+            )
+
+            # (c) Delete the file from worktree while bad version remains staged -> still fails
+            # both with an explicit file path and with `.`.
+            target.unlink()
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(repo), "--staged", "src/nvidia/src/sample.rs"]), 1
+            )
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(repo), "--staged", "."]), 1
+            )
+
+            # (b) Stage clean version, then add bad version only in worktree -> --staged passes.
+            target.write_text("pub fn clean() {}\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            target.write_text(
+                "pub fn clean(p: *const u32) -> u32 {\n    unsafe { *p }\n}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(repo), "--staged"]), 0
+            )
+
+            # Missing explicit file and mistyped directory in non-staged mode exit 2.
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(repo), "src/nvidia/src/nonexistent.rs"]), 2
+            )
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(repo), "src/nvidia/srx"]), 2
+            )
 
 
 if __name__ == "__main__":

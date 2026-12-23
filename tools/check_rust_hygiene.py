@@ -279,6 +279,79 @@ def _skip_char_literal(src: str, idx: int) -> int | None:
     return None
 
 
+def _skip_rust_item_prefix(masked: str, idx: int) -> str | None:
+    """Return the item keyword after optional visibility/qualifiers, or None."""
+    n = len(masked)
+    i = idx
+    ident_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+    item_keywords = {"fn", "struct", "enum", "trait", "impl", "union", "mod", "type"}
+    while i < n:
+        while i < n and masked[i] in " \t\r\n":
+            i += 1
+        m = ident_re.match(masked, i)
+        if not m:
+            return None
+        tok = m.group(0)
+        i = m.end()
+        if tok == "pub":
+            while i < n and masked[i] in " \t\r\n":
+                i += 1
+            if i < n and masked[i] == "(":
+                i = _find_matching_delim(masked, i, "(", ")") + 1
+            continue
+        if tok == "extern":
+            while i < n and masked[i] in " \t\r\n":
+                i += 1
+            if i < n and masked[i] == '"':
+                close_q = masked.find('"', i + 1)
+                if close_q != -1:
+                    i = close_q + 1
+            continue
+        if tok in ("async", "unsafe", "default", "const"):
+            continue
+        if tok in item_keywords:
+            return tok
+        return None
+    return None
+
+
+_MOD_OPEN_RE = re.compile(r"\bmod\s+(?:r#)?[A-Za-z_][A-Za-z0-9_]*\s*$")
+
+
+def _collect_extern_c_by_module(src: str, prod: str) -> dict[int, list[int]]:
+    """Group `unsafe extern "C" {` line numbers by enclosing Rust module ID."""
+    matches = [
+        (m.start(), _line_of(prod, m.start()))
+        for m in _UNSAFE_EXTERN_RE.finditer(prod)
+        if '"C"' in src[m.start() : m.end()]
+    ]
+    if not matches:
+        return {}
+    by_mod: dict[int, list[int]] = {}
+    mod_stack: list[int] = [0]
+    brace_is_mod: list[bool] = []
+    mi = 0
+    num_matches = len(matches)
+    for i, ch in enumerate(prod):
+        while mi < num_matches and matches[mi][0] == i:
+            by_mod.setdefault(mod_stack[-1], []).append(matches[mi][1])
+            mi += 1
+        if mi >= num_matches:
+            break
+        if ch == "{":
+            lookback = prod[max(0, i - 128) : i]
+            if _MOD_OPEN_RE.search(lookback):
+                mod_stack.append(i)
+                brace_is_mod.append(True)
+            else:
+                brace_is_mod.append(False)
+        elif ch == "}":
+            if brace_is_mod:
+                if brace_is_mod.pop() and len(mod_stack) > 1:
+                    mod_stack.pop()
+    return by_mod
+
+
 def _find_matching_delim(masked: str, start: int, open_ch: str, close_ch: str) -> int:
     depth = 0
     n = len(masked)
@@ -352,13 +425,17 @@ def mask_cfg_test_items(masked: str) -> str:
                                 j = _find_matching_delim(masked, nb, "[", "]") + 1
                                 continue
                         break
-                    # Skip the item until `;`, `,` (field/variant/arm), unmatched `}`, or `{ ... }`.
+                    # Items (fn/struct/enum/trait/impl/union/mod/type) never end at `,`.
+                    # For fields/variants/arms, track `<...>` depth for `,` only.
+                    is_item = _skip_rust_item_prefix(masked, j) is not None
                     paren = 0
                     brack = 0
+                    angle = 0
                     item_end = n
                     k = j
                     while k < n:
                         c = chars[k]
+                        nxt = chars[k + 1] if k + 1 < n else ""
                         if c == "(":
                             paren += 1
                         elif c == ")" and paren > 0:
@@ -367,11 +444,31 @@ def mask_cfg_test_items(masked: str) -> str:
                             brack += 1
                         elif c == "]" and brack > 0:
                             brack -= 1
-                        elif paren == 0 and brack == 0:
+                        elif not is_item and paren == 0 and brack == 0:
+                            if c == "-" and nxt == ">":
+                                k += 2
+                                continue
+                            if c == "=" and nxt == ">":
+                                angle = 0
+                                k += 2
+                                continue
+                            if c == "<" and nxt in ("<", "="):
+                                k += 2
+                                continue
+                            if c == ">" and nxt in (">", "="):
+                                k += 2
+                                continue
+                            if c == "<":
+                                angle += 1
+                            elif c == ">" and angle > 0:
+                                angle -= 1
+                            elif c == "=":
+                                angle = 0
+                        if paren == 0 and brack == 0:
                             if c == ";":
                                 item_end = k + 1
                                 break
-                            if c == ",":
+                            if c == "," and not is_item and angle == 0:
                                 item_end = k + 1
                                 break
                             if c == "}":
@@ -445,6 +542,7 @@ def _has_allow_comment(
 
 def _has_safety_comment(
     src: str,
+    masked: str,
     raw_lines: list[str],
     masked_lines: list[str],
     comments_by_end: dict[int, list[tuple[int, int, str]]],
@@ -452,9 +550,15 @@ def _has_safety_comment(
     unsafe_offset: int,
     unsafe_line: int,
 ) -> bool:
-    # Check real block comment spans on the same line immediately before `unsafe`.
+    # Check real block comment spans on the same line immediately before `unsafe`
+    # (no intervening code allowed between comment end and `unsafe`).
     for s, e, kind in comments_by_end.get(unsafe_line, ()):
-        if kind == "block" and e <= unsafe_offset and _comment_has_safety(src[s:e], kind):
+        if (
+            kind == "block"
+            and e <= unsafe_offset
+            and not masked[e:unsafe_offset].strip()
+            and _comment_has_safety(src[s:e], kind)
+        ):
             return True
 
     # Walk contiguous comment-only / attribute lines immediately above `unsafe_line`.
@@ -512,31 +616,37 @@ def scan_source(
         return only_lines is None or lineno in only_lines
 
     if rule in ("all", "banned"):
-        for lineno, line in enumerate(prod_lines, start=1):
-            if not want_line(lineno):
-                continue
-            if not line.strip():
-                continue
-            if _has_allow_comment(src, comments_by_end, lineno):
-                continue
-            for check_name, pattern, advice in BANNED_PATTERNS:
-                if pattern.search(line):
-                    findings.append(
-                        Finding(
-                            path=path,
-                            line=lineno,
-                            rule="banned",
-                            check=check_name,
-                            message=f"disallowed kernel-Rust pattern `{check_name}` ({advice})",
-                        )
+        seen_banned: set[tuple[int, str]] = set()
+        for check_name, pattern, advice in BANNED_PATTERNS:
+            for match in pattern.finditer(prod):
+                start_ln = _line_of(prod, match.start())
+                end_ln = _line_of(prod, max(match.start(), match.end() - 1))
+                if (start_ln, check_name) in seen_banned:
+                    continue
+                if only_lines is not None and only_lines.isdisjoint(
+                    range(start_ln, end_ln + 1)
+                ):
+                    continue
+                if _has_allow_comment(src, comments_by_end, start_ln) or (
+                    end_ln != start_ln
+                    and _has_allow_comment(src, comments_by_end, end_ln)
+                ):
+                    continue
+                seen_banned.add((start_ln, check_name))
+                findings.append(
+                    Finding(
+                        path=path,
+                        line=start_ln,
+                        rule="banned",
+                        check=check_name,
+                        message=f"disallowed kernel-Rust pattern `{check_name}` ({advice})",
                     )
+                )
 
-        extern_c_lines: list[int] = []
-        for match in _UNSAFE_EXTERN_RE.finditer(prod):
-            orig_slice = src[match.start() : match.end()]
-            if '"C"' in orig_slice:
-                extern_c_lines.append(_line_of(prod, match.start()))
-        if len(extern_c_lines) > 1:
+        extern_by_mod = _collect_extern_c_by_module(src, prod)
+        for extern_c_lines in extern_by_mod.values():
+            if len(extern_c_lines) <= 1:
+                continue
             if only_lines is None:
                 flagged = extern_c_lines[1:]
             else:
@@ -563,6 +673,7 @@ def scan_source(
                 continue
             if not _has_safety_comment(
                 src,
+                masked,
                 raw_lines,
                 masked_lines,
                 comments_by_end,
@@ -584,19 +695,59 @@ def scan_source(
     return findings
 
 
+_C_ESCAPES = {
+    "a": 0x07,
+    "b": 0x08,
+    "f": 0x0C,
+    "n": 0x0A,
+    "r": 0x0D,
+    "t": 0x09,
+    "v": 0x0B,
+    "\\": ord("\\"),
+    '"': ord('"'),
+}
+
+
+def _unquote_git_path(raw: str) -> str:
+    """Decode a Git unified-diff `+++` target path (without stripping filename spaces)."""
+    target = raw.split("\t", 1)[0]
+    if target == "/dev/null":
+        return ""
+    if len(target) >= 2 and target[0] == '"' and target[-1] == '"':
+        inner = target[1:-1]
+        buf = bytearray()
+        i = 0
+        n = len(inner)
+        while i < n:
+            ch = inner[i]
+            if ch == "\\" and i + 1 < n:
+                nxt = inner[i + 1]
+                if nxt in "01234567" and i + 3 < n and all(
+                    c in "01234567" for c in inner[i + 1 : i + 4]
+                ):
+                    buf.append(int(inner[i + 1 : i + 4], 8))
+                    i += 4
+                    continue
+                if nxt in _C_ESCAPES:
+                    buf.append(_C_ESCAPES[nxt])
+                    i += 2
+                    continue
+            buf.extend(ch.encode("utf-8", errors="surrogateescape"))
+            i += 1
+        target = buf.decode("utf-8", errors="surrogateescape")
+    if target.startswith("b/"):
+        target = target[2:]
+    return target
+
+
 def parse_git_diff_added_lines(diff_text: str) -> dict[str, set[int]]:
     """Map each modified/added file path to its 1-indexed added line numbers."""
     added: dict[str, set[int]] = {}
     current_path: str | None = None
     for line in diff_text.splitlines():
         if line.startswith("+++ "):
-            target = line[4:].strip()
-            if target == "/dev/null":
-                current_path = None
-            elif target.startswith("b/"):
-                current_path = target[2:]
-            else:
-                current_path = target
+            decoded = _unquote_git_path(line[4:])
+            current_path = decoded if decoded else None
             continue
         hunk = _HUNK_RE.match(line)
         if hunk and current_path is not None:
@@ -608,7 +759,7 @@ def parse_git_diff_added_lines(diff_text: str) -> dict[str, set[int]]:
 
 
 def _git_diff_lines(repo_root: Path, staged: bool, diff_base: str | None) -> dict[str, set[int]]:
-    cmd = ["git", "diff", "--unified=0", "--diff-filter=AMCR", "--no-color"]
+    cmd = ["git", "-c", "core.quotePath=false", "diff", "--unified=0", "--diff-filter=AMCR", "--no-color"]
     if staged:
         cmd.append("--cached")
     elif diff_base is not None:
@@ -616,10 +767,70 @@ def _git_diff_lines(repo_root: Path, staged: bool, diff_base: str | None) -> dic
             raise ValueError(f"invalid --diff-base ref: {diff_base!r}")
         cmd.extend(["--end-of-options", diff_base])
     cmd.extend(["--", *DEFAULT_ROOTS])
-    proc = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, cwd=repo_root, capture_output=True, check=False)
     if proc.returncode != 0:
-        raise RuntimeError(f"git diff failed (rc={proc.returncode}): {proc.stderr.strip()}")
-    return parse_git_diff_added_lines(proc.stdout)
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git diff failed (rc={proc.returncode}): {err}")
+    return parse_git_diff_added_lines(
+        proc.stdout.decode("utf-8", errors="surrogateescape")
+    )
+
+
+def _git_read_staged(repo_root: Path, rel: str) -> str:
+    proc = subprocess.run(
+        ["git", "show", f":{rel}"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git show :{rel} failed (rc={proc.returncode}): {proc.stderr.strip()}")
+    return proc.stdout
+
+
+def _git_staged_paths(repo_root: Path) -> set[str]:
+    proc = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--", *DEFAULT_ROOTS],
+        cwd=repo_root,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git ls-files failed (rc={proc.returncode}): {err}")
+    return {
+        entry.decode("utf-8", errors="surrogateescape")
+        for entry in proc.stdout.split(b"\x00")
+        if entry
+    }
+
+
+def _match_staged_explicit_paths(
+    repo_root: Path, explicit: list[str], index_paths: set[str]
+) -> set[str]:
+    resolved_root = repo_root.resolve()
+    matched: set[str] = set()
+    for raw in explicit:
+        p = Path(raw)
+        if p.is_absolute():
+            rel = p.resolve().relative_to(resolved_root).as_posix()
+        else:
+            rel = os.path.normpath(raw).replace("\\", "/")
+            if rel.startswith("./"):
+                rel = rel[2:]
+        rel = rel.rstrip("/")
+        if rel in ("", "."):
+            hits = set(index_paths)
+        else:
+            prefix = f"{rel}/"
+            hits = {
+                path for path in index_paths if path == rel or path.startswith(prefix)
+            }
+        if not hits and not (repo_root / raw).exists():
+            raise FileNotFoundError(f"explicit path not found: {raw}")
+        matched.update(path for path in hits if is_production_rust_path(path))
+    return matched
 
 
 def _collect_paths(repo_root: Path, explicit: list[str]) -> list[str]:
@@ -630,6 +841,8 @@ def _collect_paths(repo_root: Path, explicit: list[str]) -> list[str]:
             p = Path(raw)
             if not p.is_absolute():
                 p = repo_root / p
+            if not p.exists():
+                raise FileNotFoundError(f"explicit path not found: {raw}")
             if p.is_dir():
                 for child in sorted(p.rglob("*.rs")):
                     rel = child.resolve().relative_to(resolved_root).as_posix()
@@ -675,8 +888,24 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         all_findings: list[Finding] = []
-        if args.staged or args.diff_base is not None:
-            diff_map = _git_diff_lines(repo_root, args.staged, args.diff_base)
+        if args.staged:
+            diff_map = _git_diff_lines(repo_root, True, None)
+            explicit_set = (
+                _match_staged_explicit_paths(repo_root, args.paths, _git_staged_paths(repo_root))
+                if args.paths
+                else None
+            )
+            for rel, added_lines in sorted(diff_map.items()):
+                if not is_production_rust_path(rel):
+                    continue
+                if explicit_set is not None and rel not in explicit_set:
+                    continue
+                src = _git_read_staged(repo_root, rel)
+                all_findings.extend(
+                    scan_source(rel, src, rule=args.rule, only_lines=added_lines)
+                )
+        elif args.diff_base is not None:
+            diff_map = _git_diff_lines(repo_root, False, args.diff_base)
             explicit_set = set(_collect_paths(repo_root, args.paths)) if args.paths else None
             for rel, added_lines in sorted(diff_map.items()):
                 if not is_production_rust_path(rel):
