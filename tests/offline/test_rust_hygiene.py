@@ -1720,6 +1720,119 @@ class RustHygieneTests(unittest.TestCase):
                     expected,
                 )
 
+    def test_first_extern_same_line_banned_and_inter_hunk_context(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "diff.interHunkContext", "3"], cwd=repo, check=True)
+            src_dir = repo / "src/nvidia/src"
+            src_dir.mkdir(parents=True)
+
+            # 1. First extern block inserted before an allowed existing block.
+            ext_before = src_dir / "ext_before.rs"
+            ext_before.write_text(
+                "// hygiene-allow: existing declaration\n"
+                'unsafe extern "C" { fn old(); }\n',
+                encoding="utf-8",
+            )
+            # 2. Second extern block added below an untouched first block.
+            ext_after = src_dir / "ext_after.rs"
+            ext_after.write_text(
+                'unsafe extern "C" { fn first(); }\n',
+                encoding="utf-8",
+            )
+            # 3. Same-line dual str_eq where only second multiline comparison changes.
+            same_line_edit = src_dir / "same_line_edit.rs"
+            same_line_edit.write_text(
+                "pub fn f(s: &str) {\n"
+                '    let _ = (s == "a") || s ==\n'
+                '        "b";\n'
+                "}\n",
+                encoding="utf-8",
+            )
+            # 4. Same-line dual str_eq untouched while unrelated line changes.
+            same_line_untouched = src_dir / "same_line_untouched.rs"
+            same_line_untouched.write_text(
+                "pub fn f(s: &str) {\n"
+                '    let _ = (s == "a") || s ==\n'
+                '        "b";\n'
+                "    let _y = 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # 5. Nearby edits around untouched legacy unsafe with diff.interHunkContext=3.
+            inter_hunk = src_dir / "inter_hunk.rs"
+            inter_hunk.write_text(
+                "pub fn f(p: *const u32) -> u32 {\n"
+                "    let _a = 1;\n"
+                "    let v = unsafe { *p };\n"
+                "    let _b = 2;\n"
+                "    let _c = 3;\n"
+                "    v\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
+
+            ext_before.write_text(
+                'unsafe extern "C" { fn new(); }\n'
+                "// hygiene-allow: existing declaration\n"
+                'unsafe extern "C" { fn old(); }\n',
+                encoding="utf-8",
+            )
+            ext_after.write_text(
+                'unsafe extern "C" { fn first(); }\n'
+                'unsafe extern "C" { fn second(); }\n',
+                encoding="utf-8",
+            )
+            same_line_edit.write_text(
+                "pub fn f(s: &str) {\n"
+                '    let _ = (s == "a") || s ==\n'
+                '        "c";\n'
+                "}\n",
+                encoding="utf-8",
+            )
+            same_line_untouched.write_text(
+                "pub fn f(s: &str) {\n"
+                '    let _ = (s == "a") || s ==\n'
+                '        "b";\n'
+                "    let _y = 2;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            inter_hunk.write_text(
+                "pub fn f(p: *const u32) -> u32 {\n"
+                "    let _a = 10;\n"
+                "    let v = unsafe { *p };\n"
+                "    let _b = 2;\n"
+                "    let _c = 30;\n"
+                "    v\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+
+            expected = [
+                ("src/nvidia/src/ext_after.rs", 2, "repeated_extern_c"),
+                ("src/nvidia/src/ext_before.rs", 1, "repeated_extern_c"),
+                ("src/nvidia/src/same_line_edit.rs", 2, "str_eq"),
+            ]
+            for args in (
+                ["--repo-root", str(repo), "--staged", "--json"],
+                ["--repo-root", str(repo), "--diff-base", "HEAD", "--json"],
+            ):
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = hygiene.main(args)
+                self.assertEqual(rc, 1)
+                self.assertEqual(
+                    [(item["path"], item["line"], item["check"]) for item in json.loads(buf.getvalue())],
+                    expected,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -903,8 +903,10 @@ def _scan_source_spans(
     *,
     rule: str = "all",
     only_lines: set[int] | None = None,
-) -> list[tuple[Finding, int, int]]:
-    """Scan a single Rust source file and return `(finding, span_start_ln, span_end_ln)`."""
+    dedup_banned: bool = True,
+    include_first_extern: bool = False,
+) -> list[tuple[Finding, int, int, bool]]:
+    """Scan a Rust file and return `(finding, span_start_ln, span_end_ln, require_touched)`."""
     if rule not in ("all", "banned", "safety"):
         raise ValueError(f"unknown rule: {rule}")
 
@@ -913,7 +915,7 @@ def _scan_source_spans(
     masked_lines = masked.split("\n")
     comments_by_end, comment_lines = _index_comments(src, comments)
     prod = mask_cfg_test_items(masked)
-    items: list[tuple[Finding, int, int]] = []
+    items: list[tuple[Finding, int, int, bool]] = []
 
     if rule in ("all", "banned"):
         seen_banned: set[tuple[int, str]] = set()
@@ -926,7 +928,7 @@ def _scan_source_spans(
             for span_start, span_end in spans:
                 start_ln = _line_of(prod, span_start)
                 end_ln = _line_of(prod, max(span_start, span_end - 1))
-                if (start_ln, check_name) in seen_banned:
+                if dedup_banned and (start_ln, check_name) in seen_banned:
                     continue
                 if only_lines is not None and only_lines.isdisjoint(
                     range(start_ln, end_ln + 1)
@@ -937,7 +939,8 @@ def _scan_source_spans(
                     and _has_allow_comment(src, masked_lines, comments_by_end, end_ln)
                 ):
                     continue
-                seen_banned.add((start_ln, check_name))
+                if dedup_banned:
+                    seen_banned.add((start_ln, check_name))
                 items.append(
                     (
                         Finding(
@@ -949,6 +952,7 @@ def _scan_source_spans(
                         ),
                         start_ln,
                         end_ln,
+                        False,
                     )
                 )
 
@@ -957,11 +961,16 @@ def _scan_source_spans(
             if len(extern_c_lines) <= 1:
                 continue
             if only_lines is None:
-                flagged = extern_c_lines[1:]
+                flagged = extern_c_lines if include_first_extern else extern_c_lines[1:]
             else:
                 flagged = [ln for ln in extern_c_lines if ln in only_lines]
             for lineno in flagged:
                 if not _has_allow_comment(src, masked_lines, comments_by_end, lineno):
+                    is_first_only = (
+                        include_first_extern
+                        and only_lines is None
+                        and lineno == extern_c_lines[0]
+                    )
                     items.append(
                         (
                             Finding(
@@ -976,6 +985,7 @@ def _scan_source_spans(
                             ),
                             lineno,
                             lineno,
+                            is_first_only,
                         )
                     )
 
@@ -1015,6 +1025,7 @@ def _scan_source_spans(
                     ),
                     lineno,
                     end_ln,
+                    False,
                 )
             )
 
@@ -1030,7 +1041,7 @@ def scan_source(
     only_lines: set[int] | None = None,
 ) -> list[Finding]:
     """Scan a single Rust production source file and return hygiene findings."""
-    return [f for f, _, _ in _scan_source_spans(path, src, rule=rule, only_lines=only_lines)]
+    return [f for f, _, _, _ in _scan_source_spans(path, src, rule=rule, only_lines=only_lines)]
 
 
 def _scan_diff_entry(
@@ -1044,22 +1055,36 @@ def _scan_diff_entry(
     if old_src is None:
         return scan_source(path, new_src, rule=rule)
     old_counts = Counter(
-        (f.line, f.rule, f.check) for f in scan_source(path, old_src, rule=rule)
+        (f.line, f.rule, f.check)
+        for f, _, _, _ in _scan_source_spans(path, old_src, rule=rule, dedup_banned=False)
     )
     findings: list[Finding] = []
-    for finding, span_start, span_end in _scan_source_spans(path, new_src, rule=rule):
+    seen_banned: set[tuple[str, int, str]] = set()
+    for finding, span_start, span_end, require_touched in _scan_source_spans(
+        path,
+        new_src,
+        rule=rule,
+        dedup_banned=False,
+        include_first_extern=True,
+    ):
         old_ln = _map_new_to_old_line(finding.line, change.hunks)
         touched = not change.added_lines.isdisjoint(range(span_start, span_end + 1)) or (
             finding.rule == "safety"
             and any(span_start < d <= span_end for d in change.deletion_anchors)
         )
-        if old_ln is None or touched:
-            findings.append(finding)
-            continue
-        key = (old_ln, finding.rule, finding.check)
-        if old_counts[key] > 0:
-            old_counts[key] -= 1
-            continue
+        if require_touched:
+            if not (old_ln is None or touched):
+                continue
+        elif not (old_ln is None or touched):
+            key = (old_ln, finding.rule, finding.check)
+            if old_counts[key] > 0:
+                old_counts[key] -= 1
+                continue
+        if finding.rule == "banned":
+            bkey = (finding.path, finding.line, finding.check)
+            if bkey in seen_banned:
+                continue
+            seen_banned.add(bkey)
         findings.append(finding)
     return findings
 
@@ -1212,6 +1237,8 @@ def _git_diff_changes(
         "git",
         "-c",
         "core.quotePath=false",
+        "-c",
+        "diff.interHunkContext=0",
         "diff",
         "-M",
         "--unified=0",
