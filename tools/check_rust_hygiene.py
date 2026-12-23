@@ -519,6 +519,22 @@ def _find_annotated_item_end(masked: str, start: int) -> int:
                 item_end = brace_end + 1 if brace_end < n else n
                 break
         k += 1
+    if not is_item and m_head is not None and m_head.group(0) == "if":
+        p = item_end
+        while p < n and masked[p] in " \t\r\n":
+            p += 1
+        m_else = _IDENT_RE.match(masked, p)
+        if m_else is not None and m_else.group(0) == "else":
+            q = m_else.end()
+            while q < n and masked[q] in " \t\r\n":
+                q += 1
+            if q < n and masked[q] == "{":
+                eb = _find_matching_delim(masked, q, "{", "}")
+                item_end = eb + 1 if eb < n else n
+            else:
+                m_if = _IDENT_RE.match(masked, q)
+                if m_if is not None and m_if.group(0) == "if":
+                    item_end = _find_annotated_item_end(masked, q)
     return item_end
 
 
@@ -801,16 +817,19 @@ def _inspect_safety_comment(
 
     header_start_line = _line_of(masked, prefix_end)
 
-    # Check real block comment spans on the same line immediately before `unsafe`
-    # (allowing whitespace/comments and balanced `#[...]` attributes between them).
-    for s, e, kind in comments_by_end.get(unsafe_line, ()):
-        if (
-            kind == "block"
-            and e <= unsafe_offset
-            and prefix_end <= e
-            and _comment_has_safety(src[s:e], kind)
-        ):
-            return True, header_start_line
+    # Check real block comment spans immediately before `unsafe` or before a
+    # multiline attribute's opening line (allowing only whitespace/comments and
+    # balanced `#[...]` attributes between them).
+    check_lines = (unsafe_line,) if header_start_line == unsafe_line else (unsafe_line, header_start_line)
+    for target_ln in check_lines:
+        for s, e, kind in comments_by_end.get(target_ln, ()):
+            if (
+                kind == "block"
+                and e <= unsafe_offset
+                and prefix_end <= e
+                and _comment_has_safety(src[s:e], kind)
+            ):
+                return True, header_start_line
 
     # Consult preceding lines for single-statement initializers such as
     # `let scratch = unsafe { ... };` or `let buf: [u8; 4] = unsafe { ... };`,
@@ -964,12 +983,10 @@ def _scan_source_spans(
                 flagged = extern_c_lines if include_first_extern else extern_c_lines[1:]
             else:
                 flagged = [ln for ln in extern_c_lines if ln in only_lines]
-            for lineno in flagged:
+            for idx, lineno in enumerate(flagged):
                 if not _has_allow_comment(src, masked_lines, comments_by_end, lineno):
                     is_first_only = (
-                        include_first_extern
-                        and only_lines is None
-                        and lineno == extern_c_lines[0]
+                        include_first_extern and only_lines is None and idx == 0
                     )
                     items.append(
                         (
@@ -1241,6 +1258,9 @@ def _git_diff_changes(
         "diff.interHunkContext=0",
         "diff",
         "-M",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--text",
         "--unified=0",
         "--diff-filter=AMCR",
         "--no-color",

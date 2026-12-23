@@ -1833,6 +1833,94 @@ class RustHygieneTests(unittest.TestCase):
                     expected,
                 )
 
+    def test_cfg_test_if_else_multiline_attr_safety_same_line_extern_and_raw_git_diff(self):
+        # 1. #[cfg(test)] if ... else if ... else ... excludes all branches, not following code.
+        src_if = (
+            "pub fn f(a: &mut [u8], cond: bool) {\n"
+            "    #[cfg(test)]\n"
+            "    if true {} else if cond { a.fill(0); } else { a.fill(1); }\n"
+            "    a.fill(2);\n"
+            "}\n"
+        )
+        self.assertEqual(
+            [(f.line, f.check) for f in hygiene.scan_source("src/nvidia/src/a.rs", src_if, rule="banned")],
+            [(4, "fill")],
+        )
+
+        # 2. Inline SAFETY comment before a multiline attribute covers `unsafe {`, while code gap rejects.
+        src_attr = (
+            "pub fn ok(p: *const u8) -> u8 {\n"
+            "    /* SAFETY: p is valid */ #[allow(\n"
+            "        unused\n"
+            "    )] unsafe { *p }\n"
+            "}\n"
+            "pub fn bad(p: *const u8) -> u8 {\n"
+            "    /* SAFETY: stale */ foo(); #[allow(\n"
+            "        unused\n"
+            "    )] unsafe { *p }\n"
+            "}\n"
+        )
+        self.assertEqual(
+            [(f.line, f.check) for f in hygiene.scan_source("src/nvidia/src/a.rs", src_attr, rule="safety")],
+            [(9, "missing_safety_comment")],
+        )
+
+        # 3 & 4. Two extern blocks on one line after removing #[cfg(test)], plus
+        # diff.external=true / core.bigFileThreshold=1 must not suppress textual diffs.
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "diff.external", "true"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "core.bigFileThreshold", "1"], cwd=repo, check=True)
+            src_dir = repo / "src/nvidia/src"
+            src_dir.mkdir(parents=True)
+
+            bindings = src_dir / "bindings.rs"
+            bindings.write_text(
+                "#[cfg(test)]\n"
+                "mod bindings {\n"
+                '    unsafe extern "C" { fn a(); } unsafe extern "C" { fn b(); }\n'
+                "}\n",
+                encoding="utf-8",
+            )
+            new_unsafe = src_dir / "new_unsafe.rs"
+            new_unsafe.write_text("pub fn clean() {}\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
+
+            bindings.write_text(
+                "mod bindings {\n"
+                '    unsafe extern "C" { fn a(); } unsafe extern "C" { fn b(); }\n'
+                "}\n",
+                encoding="utf-8",
+            )
+            new_unsafe.write_text(
+                "pub fn bad(p: *const u32) -> u32 {\n"
+                "    unsafe { *p }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+
+            expected = [
+                ("src/nvidia/src/bindings.rs", 2, "repeated_extern_c"),
+                ("src/nvidia/src/new_unsafe.rs", 2, "missing_safety_comment"),
+            ]
+            for args in (
+                ["--repo-root", str(repo), "--staged", "--json"],
+                ["--repo-root", str(repo), "--diff-base", "HEAD", "--json"],
+            ):
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = hygiene.main(args)
+                self.assertEqual(rc, 1)
+                self.assertEqual(
+                    [(item["path"], item["line"], item["check"]) for item in json.loads(buf.getvalue())],
+                    expected,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
