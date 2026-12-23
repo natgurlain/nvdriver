@@ -20,24 +20,28 @@ Builds a local DKMS `.deb` package for `nvidia_rs`, `nvidia_rs_modeset`,
 
 ## Build a local `.deb`
 
-From the repository root:
+From the repository root, build in an isolated temporary directory so your
+checkout and any existing `debian/` directory are never modified or deleted:
 
 ```sh
-cp -a packaging/debian debian
-dpkg-buildpackage -b -us -uc
+BUILD_DIR="$(mktemp -d)"
+mkdir -p "$BUILD_DIR/src"
+cp -a Makefile utils.mk version.mk Cargo.toml Cargo.lock rust-toolchain.toml dkms.conf src kernel-open tools "$BUILD_DIR/src/"
+cp -a packaging/debian "$BUILD_DIR/src/debian"
+(cd "$BUILD_DIR/src" && dpkg-buildpackage -b -us -uc)
 ```
 
-Install the resulting package (from the parent directory):
+Install the resulting package:
 
 ```sh
-sudo dpkg -i ../nvdriver-dkms_*.deb
+sudo dpkg -i "$BUILD_DIR"/nvdriver-dkms_*.deb
 sudo apt-get install -f   # if any DKMS/build dependencies are missing
 ```
 
-Remove the temporary `debian/` directory in the repository checkout afterwards:
+Remove the temporary build directory afterwards:
 
 ```sh
-rm -rf debian
+rm -rf "$BUILD_DIR"
 ```
 
 ## Safe defaults and Secure Boot

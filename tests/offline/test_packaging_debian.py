@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -63,12 +64,16 @@ class DebianPackagingTests(unittest.TestCase):
             "copyright",
             "rules",
             "source/format",
-            "nvdriver-dkms.dkms",
             "70-nvdriver.rules",
             "nvdriver.conf",
             "README.md",
         ):
             self.assertTrue((DEB_DIR / rel).is_file(), f"missing packaging/debian/{rel}")
+        # Generated from root dkms.conf inside override_dh_dkms (AGENTS.md §4).
+        self.assertFalse(
+            (DEB_DIR / "nvdriver-dkms.dkms").exists(),
+            "packaging/debian/nvdriver-dkms.dkms must be generated, not duplicated",
+        )
 
     def test_changelog_version_matches_dkms_conf(self) -> None:
         dkms = _parse_kv_file((REPO_ROOT / "dkms.conf").read_text(encoding="utf-8"))
@@ -135,6 +140,16 @@ class DebianPackagingTests(unittest.TestCase):
             self.assertNotIn("make", recipe.split())
             self.assertNotIn("$(MAKE)", recipe)
             self.assertNotIn("dh_auto_clean", recipe)
+        self.assertTrue(
+            any("debian/nvdriver-dkms.dkms" in recipe for recipe in targets["override_dh_auto_clean"]),
+            "override_dh_auto_clean must remove generated debian/nvdriver-dkms.dkms",
+        )
+        self.assertIn("override_dh_dkms", targets)
+        self.assertTrue(
+            any("dkms.conf" in recipe and "debian/nvdriver-dkms.dkms" in recipe for recipe in targets["override_dh_dkms"]),
+            "override_dh_dkms must generate debian/nvdriver-dkms.dkms from root dkms.conf",
+        )
+        self.assertIn("dh_dkms -V $(DEB_VERSION_UPSTREAM)", targets["override_dh_dkms"])
 
         install_recipes = targets["override_dh_auto_install"]
         cp_sources: set[str] = set()
@@ -207,14 +222,112 @@ class DebianPackagingTests(unittest.TestCase):
         )
 
     def test_dkms_config_matches_root_dkms_conf(self) -> None:
-        root_dkms = _parse_kv_file((REPO_ROOT / "dkms.conf").read_text(encoding="utf-8"))
-        deb_dkms = _parse_kv_file((DEB_DIR / "nvdriver-dkms.dkms").read_text(encoding="utf-8"))
+        rules_text = (DEB_DIR / "rules").read_text(encoding="utf-8")
+        awk_match = re.search(
+            r"^\tawk '([^']+)' dkms\.conf > debian/nvdriver-dkms\.dkms\.tmp && mv debian/nvdriver-dkms\.dkms\.tmp debian/nvdriver-dkms\.dkms$",
+            rules_text,
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(awk_match, "could not find dkms.conf generation command in override_dh_dkms")
+        assert awk_match is not None
+        awk_program = awk_match.group(1)
+
+        root_dkms_path = REPO_ROOT / "dkms.conf"
+        gen = subprocess.run(
+            ["awk", awk_program, str(root_dkms_path)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        root_dkms = _parse_kv_file(root_dkms_path.read_text(encoding="utf-8"))
+        deb_dkms = _parse_kv_file(gen.stdout)
         self.assertEqual(deb_dkms["PACKAGE_VERSION"], '"#MODULE_VERSION#"')
         self.assertEqual(set(deb_dkms.keys()), set(root_dkms.keys()))
         for key in root_dkms:
             if key == "PACKAGE_VERSION":
                 continue
             self.assertEqual(deb_dkms[key], root_dkms[key], f"mismatch for {key}")
+
+        with tempfile.TemporaryDirectory() as td:
+            missing = Path(td) / "missing.conf"
+            missing.write_text('PACKAGE_NAME="nvdriver"\n', encoding="utf-8")
+            self.assertNotEqual(
+                subprocess.run(["awk", awk_program, str(missing)], capture_output=True, check=False).returncode,
+                0,
+            )
+            dup = Path(td) / "dup.conf"
+            dup.write_text(
+                'PACKAGE_VERSION="0.4.0"\nPACKAGE_VERSION="0.4.1"\n',
+                encoding="utf-8",
+            )
+            self.assertNotEqual(
+                subprocess.run(["awk", awk_program, str(dup)], capture_output=True, check=False).returncode,
+                0,
+            )
+
+    def test_readme_uses_isolated_build_dir(self) -> None:
+        readme = (DEB_DIR / "README.md").read_text(encoding="utf-8")
+        self.assertIn("mktemp -d", readme)
+        self.assertNotIn("cp -a packaging/debian debian", readme)
+        self.assertNotRegex(readme, r"(?m)^rm -rf debian\s*$")
+
+    @unittest.skipUnless(
+        shutil.which("dpkg-buildpackage") and shutil.which("dh_dkms") and shutil.which("dpkg-deb"),
+        "requires dpkg-buildpackage, dh_dkms, and dpkg-deb",
+    )
+    def test_dpkg_buildpackage_smoke(self) -> None:
+        root_dkms = _parse_kv_file((REPO_ROOT / "dkms.conf").read_text(encoding="utf-8"))
+        version = root_dkms["PACKAGE_VERSION"].strip('"')
+        with tempfile.TemporaryDirectory() as td:
+            build_root = Path(td)
+            src_dir = build_root / "src"
+            src_dir.mkdir()
+            for item in (
+                "Makefile",
+                "utils.mk",
+                "version.mk",
+                "Cargo.toml",
+                "Cargo.lock",
+                "rust-toolchain.toml",
+                "dkms.conf",
+                "src",
+                "kernel-open",
+                "tools",
+            ):
+                src = REPO_ROOT / item
+                dst = src_dir / item
+                if src.is_dir():
+                    shutil.copytree(src, dst, symlinks=True)
+                else:
+                    shutil.copy2(src, dst)
+            shutil.copytree(DEB_DIR, src_dir / "debian", symlinks=True)
+            subprocess.run(
+                ["dpkg-buildpackage", "-b", "-us", "-uc"],
+                cwd=src_dir,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            debs = list(build_root.glob("nvdriver-dkms_*.deb"))
+            self.assertEqual(len(debs), 1, f"expected one built .deb, got {debs}")
+            contents = subprocess.run(
+                ["dpkg-deb", "-c", str(debs[0])],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            for expected_path in (
+                f"usr/src/nvdriver-{version}/dkms.conf",
+                "usr/lib/udev/rules.d/70-nvdriver.rules",
+                "etc/modprobe.d/nvdriver.conf",
+            ):
+                self.assertIn(expected_path, contents)
+            extract_dir = build_root / "extract"
+            subprocess.run(["dpkg-deb", "-x", str(debs[0]), str(extract_dir)], check=True)
+            packaged_dkms = _parse_kv_file(
+                (extract_dir / f"usr/src/nvdriver-{version}/dkms.conf").read_text(encoding="utf-8")
+            )
+            self.assertEqual(packaged_dkms["PACKAGE_VERSION"], f'"{version}"')
 
     def test_udev_rules_match_install_sh(self) -> None:
         install_sh = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")

@@ -10,6 +10,7 @@ SRC_DEST := debian/$(PKG)/usr/src/nvdriver-$(DEB_VERSION_UPSTREAM)
 override_dh_auto_clean:
 	# DKMS manages per-kernel builds and cleaning; avoid invoking upstream
 	# make clean, which requires host kernel headers.
+	rm -f debian/nvdriver-dkms.dkms debian/nvdriver-dkms.dkms.tmp
 
 override_dh_auto_build:
 	# DKMS compiles modules against each target kernel at install time.
@@ -29,4 +30,5 @@ override_dh_auto_install:
 	install -D -m 0644 debian/nvdriver.conf debian/$(PKG)/etc/modprobe.d/nvdriver.conf
 
 override_dh_dkms:
+	awk 'BEGIN { replaced = 0 } /^PACKAGE_VERSION=/ { print "PACKAGE_VERSION=\"#MODULE_VERSION#\""; replaced++; next } { print } END { if (replaced != 1) exit 1 }' dkms.conf > debian/nvdriver-dkms.dkms.tmp && mv debian/nvdriver-dkms.dkms.tmp debian/nvdriver-dkms.dkms
 	dh_dkms -V $(DEB_VERSION_UPSTREAM)
