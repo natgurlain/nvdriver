@@ -307,12 +307,15 @@ class DebianPackagingTests(unittest.TestCase):
         self.assertIn("mktemp -d", readme)
         self.assertNotIn("cp -a packaging/debian debian", readme)
         self.assertNotRegex(readme, r"(?m)^rm -rf debian\s*$")
-        cp_match = re.search(r'^cp -a (.+) "\$BUILD_DIR/src/"$', readme, re.MULTILINE)
+        cp_match = re.search(r'^\s*cp -a (.+) "\$BUILD_DIR/src/"(?:\s*&&)?$', readme, re.MULTILINE)
         self.assertIsNotNone(cp_match, "README.md must copy required sources into $BUILD_DIR/src/")
         assert cp_match is not None
         copied = set(cp_match.group(1).split())
         self.assertIn("dkms.conf", copied)
         self.assertIn("install.sh", copied)
+        self.assertIn('BUILD_DIR="$(mktemp -d)" && : "${BUILD_DIR:?mktemp -d failed}" &&', readme)
+        self.assertIn(': "${BUILD_DIR:?BUILD_DIR is not set}" && sudo dpkg -i "$BUILD_DIR"/nvdriver-dkms_*.deb', readme)
+        self.assertIn(': "${BUILD_DIR:?BUILD_DIR is not set}" && rm -rf "$BUILD_DIR"', readme)
 
     @unittest.skipUnless(
         shutil.which("dpkg-buildpackage") and shutil.which("dh_dkms") and shutil.which("dpkg-deb"),
@@ -362,6 +365,19 @@ class DebianPackagingTests(unittest.TestCase):
             ).stdout
             for expected_path in (
                 f"usr/src/nvdriver-{version}/dkms.conf",
+                f"usr/src/nvdriver-{version}/Makefile",
+                f"usr/src/nvdriver-{version}/utils.mk",
+                f"usr/src/nvdriver-{version}/version.mk",
+                f"usr/src/nvdriver-{version}/Cargo.toml",
+                f"usr/src/nvdriver-{version}/Cargo.lock",
+                f"usr/src/nvdriver-{version}/rust-toolchain.toml",
+                f"usr/src/nvdriver-{version}/tools/check_kernel_module.py",
+                f"usr/src/nvdriver-{version}/tools/check_uvm_symbol_conformance.py",
+                f"usr/src/nvdriver-{version}/tools/check_modeset_symbol_conformance.py",
+                f"usr/src/nvdriver-{version}/tools/timer-timeout-build-product.py",
+                f"usr/src/nvdriver-{version}/tools/prepare_kernel_archive.py",
+                f"usr/src/nvdriver-{version}/tools/bridge_modversions.py",
+                f"usr/src/nvdriver-{version}/tools/stock_abi.py",
                 "usr/lib/udev/rules.d/70-nvdriver.rules",
                 "etc/modprobe.d/nvdriver.conf",
             ):
@@ -446,7 +462,7 @@ class DebianPackagingTests(unittest.TestCase):
             for pattern in forbidden:
                 self.assertNotRegex(line, pattern)
             self.assertNotIn("uvm_sysfs_compat=1", line)
-        self.assertTrue(any(line.startswith("options nvidia_rs ") for line in lines))
+        self.assertEqual(lines, ["options nvidia_rs runtime_engines=1 pci_target=*"])
 
         # Guard regexes must catch sibling modules and alias redirects without rejecting softdep.
         for bad in (

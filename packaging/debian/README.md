@@ -24,24 +24,24 @@ From the repository root, build in an isolated temporary directory so your
 checkout and any existing `debian/` directory are never modified or deleted:
 
 ```sh
-BUILD_DIR="$(mktemp -d)"
-mkdir -p "$BUILD_DIR/src"
-cp -a Makefile utils.mk version.mk Cargo.toml Cargo.lock rust-toolchain.toml dkms.conf install.sh src kernel-open tools "$BUILD_DIR/src/"
-cp -a packaging/debian "$BUILD_DIR/src/debian"
-(cd "$BUILD_DIR/src" && dpkg-buildpackage -b -us -uc)
+BUILD_DIR="$(mktemp -d)" && : "${BUILD_DIR:?mktemp -d failed}" &&
+  mkdir -p "$BUILD_DIR/src" &&
+  cp -a Makefile utils.mk version.mk Cargo.toml Cargo.lock rust-toolchain.toml dkms.conf install.sh src kernel-open tools "$BUILD_DIR/src/" &&
+  cp -a packaging/debian "$BUILD_DIR/src/debian" &&
+  (cd "$BUILD_DIR/src" && dpkg-buildpackage -b -us -uc)
 ```
 
 Install the resulting package:
 
 ```sh
-sudo dpkg -i "$BUILD_DIR"/nvdriver-dkms_*.deb
+: "${BUILD_DIR:?BUILD_DIR is not set}" && sudo dpkg -i "$BUILD_DIR"/nvdriver-dkms_*.deb
 sudo apt-get install -f   # if any DKMS/build dependencies are missing
 ```
 
 Remove the temporary build directory afterwards:
 
 ```sh
-rm -rf "$BUILD_DIR"
+: "${BUILD_DIR:?BUILD_DIR is not set}" && rm -rf "$BUILD_DIR"
 ```
 
 ## Safe defaults and Secure Boot
