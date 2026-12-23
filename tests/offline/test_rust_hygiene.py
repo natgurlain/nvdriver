@@ -2396,6 +2396,27 @@ class RustHygieneTests(unittest.TestCase):
                 (0, []),
             )
 
+            # 5. Staged `git rm` of a base symlink followed by recreating it as an
+            #    untracked regular file is still scanned in explicit --diff-base mode.
+            subprocess.run(["git", "rm", "-q", "-f", "src/nvidia/src/converted.rs"], cwd=repo, check=True)
+            converted.write_text("fn f() { unsafe {} }\n", encoding="utf-8")
+            self.assertEqual(
+                run_cli(repo, ["--diff-base", "HEAD", "src/nvidia/src/converted.rs"]),
+                (1, [("src/nvidia/src/converted.rs", 1, "missing_safety_comment")]),
+            )
+
+            # 6. Staged `git rm` of a base regular file recreated unchanged stays clean,
+            #    while recreating it with a new undocumented unsafe flags only the new line.
+            orig_legacy = legacy.read_text(encoding="utf-8")
+            subprocess.run(["git", "rm", "-q", "-f", "src/nvidia/src/legacy.rs"], cwd=repo, check=True)
+            legacy.write_text(orig_legacy, encoding="utf-8")
+            self.assertEqual(run_cli(repo, ["--diff-base", "HEAD", "src/nvidia/src/legacy.rs"]), (0, []))
+            legacy.write_text(orig_legacy + "fn extra() { unsafe {} }\n", encoding="utf-8")
+            self.assertEqual(
+                run_cli(repo, ["--diff-base", "HEAD", "src/nvidia/src/legacy.rs"]),
+                (1, [("src/nvidia/src/legacy.rs", 4, "missing_safety_comment")]),
+            )
+
     def test_raw_identifier_r_unsafe_not_flagged(self):
         safe_src = (
             "struct r#unsafe { value: u32 }\n"
@@ -2416,6 +2437,30 @@ class RustHygieneTests(unittest.TestCase):
         )
         findings = hygiene.scan_source("src/nvidia/src/a.rs", bad_src, rule="safety")
         self.assertEqual([(f.line, f.check) for f in findings], [(2, "missing_safety_comment")])
+
+    def test_posix_backslash_filename_outside_production_roots_ignored(self):
+        if os.name != "posix":
+            self.skipTest("literal backslashes in filenames require POSIX")
+        fake_name = r"src\nvidia\src\fake.rs"
+        self.assertFalse(hygiene.is_production_rust_path(fake_name))
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            (repo / "README.md").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
+            (repo / fake_name).write_text("pub fn bad() { unsafe {} }\n", encoding="utf-8")
+            for args in (
+                ["--repo-root", str(repo), "--json", fake_name],
+                ["--repo-root", str(repo), "--diff-base", "HEAD", "--json", fake_name],
+            ):
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = hygiene.main(args)
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(buf.getvalue()), [])
 
 
 if __name__ == "__main__":

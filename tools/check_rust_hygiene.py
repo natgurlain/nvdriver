@@ -22,6 +22,7 @@ import argparse
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+import difflib
 import json
 from pathlib import Path
 import os
@@ -76,7 +77,9 @@ class Finding:
 
 
 def is_production_rust_path(rel_path: str) -> bool:
-    norm = os.path.normpath(rel_path).replace("\\", "/")
+    norm = os.path.normpath(rel_path)
+    if os.sep == "\\":
+        norm = norm.replace("\\", "/")
     if norm.startswith("./"):
         norm = norm[2:]
     if norm.startswith("../") or norm == "..":
@@ -1421,7 +1424,12 @@ def _git_read_revision(repo_root: Path, rev: str, rel: str) -> str:
         raise RuntimeError(f"git show {spec} is not valid UTF-8: {exc}") from exc
 
 
-def _decode_nul_paths(stdout: bytes) -> set[str]:
+def _git_staged_paths(repo_root: Path) -> set[str]:
+    stdout = _run_git(
+        repo_root,
+        ["ls-files", "-z", "--cached", "--", *DEFAULT_ROOTS],
+        context="git ls-files",
+    )
     return {
         entry.decode("utf-8", errors="surrogateescape")
         for entry in stdout.split(b"\x00")
@@ -1429,22 +1437,47 @@ def _decode_nul_paths(stdout: bytes) -> set[str]:
     }
 
 
-def _git_staged_paths(repo_root: Path) -> set[str]:
+def _git_tree_modes(repo_root: Path, rev: str) -> dict[str, str]:
     stdout = _run_git(
         repo_root,
-        ["ls-files", "-z", "--cached", "--", *DEFAULT_ROOTS],
-        context="git ls-files",
-    )
-    return _decode_nul_paths(stdout)
-
-
-def _git_tree_paths(repo_root: Path, rev: str) -> set[str]:
-    stdout = _run_git(
-        repo_root,
-        ["ls-tree", "-r", "-z", "--name-only", "--end-of-options", rev, "--", *DEFAULT_ROOTS],
+        ["ls-tree", "-r", "-z", "--end-of-options", rev, "--", *DEFAULT_ROOTS],
         context=f"git ls-tree {rev}",
     )
-    return _decode_nul_paths(stdout)
+    modes: dict[str, str] = {}
+    for entry in stdout.split(b"\x00"):
+        if not entry:
+            continue
+        meta, sep, raw_path = entry.partition(b"\t")
+        if not sep:
+            continue
+        mode = meta.split(b" ", 1)[0].decode("ascii", errors="replace")
+        rel = raw_path.decode("utf-8", errors="surrogateescape")
+        modes[rel] = mode
+    return modes
+
+
+def _diff_change_from_sources(old_path: str, old_src: str, new_src: str) -> DiffFileChange:
+    """Build a DiffFileChange matching `parse_git_diff_changes` for untracked replacements."""
+    old_lines = old_src.split("\n")
+    new_lines = new_src.split("\n")
+    change = DiffFileChange(old_path=old_path)
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
+        None, old_lines, new_lines, autojunk=False
+    ).get_opcodes():
+        if tag == "equal":
+            continue
+        old_count = i2 - i1
+        new_count = j2 - j1
+        old_start = i1 + 1 if old_count > 0 else i1
+        new_start = j1 + 1 if new_count > 0 else j1
+        change.hunks.append((old_start, old_count, new_start, new_count))
+        if new_count > 0:
+            change.added_lines.update(range(new_start, new_start + new_count))
+        if old_count > 0:
+            change.deletion_anchors.add(
+                new_start + new_count if new_count > 0 else new_start + 1
+            )
+    return change
 
 
 def _write_line(stream: TextIO, text: str) -> None:
@@ -1671,15 +1704,24 @@ def main(argv: list[str] | None = None) -> int:
                 lambda old_rel: _git_read_revision(repo_root, args.diff_base, old_rel),
             )
             if explicit_set:
-                tracked = _git_staged_paths(repo_root) | _git_tree_paths(
-                    repo_root, args.diff_base
-                )
+                staged_paths = _git_staged_paths(repo_root)
+                base_modes = _git_tree_modes(repo_root, args.diff_base)
                 for rel in sorted(explicit_set):
-                    if rel in diff_map or rel in tracked or not is_production_rust_path(rel):
+                    if rel in diff_map or rel in staged_paths or not is_production_rust_path(rel):
                         continue
                     src = _read_worktree(rel)
-                    if src is not None:
+                    if src is None:
+                        continue
+                    base_mode = base_modes.get(rel)
+                    if base_mode is None or base_mode == "120000":
                         all_findings.extend(scan_source(rel, src, rule=args.rule))
+                    else:
+                        old_src = _git_read_revision(repo_root, args.diff_base, rel)
+                        if src != old_src:
+                            change = _diff_change_from_sources(rel, old_src, src)
+                            all_findings.extend(
+                                _scan_diff_entry(rel, src, old_src, change, args.rule)
+                            )
                 all_findings.sort(key=lambda f: (f.path, f.line))
         else:
             for rel in _collect_paths(repo_root, args.paths):
