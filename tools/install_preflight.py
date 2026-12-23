@@ -342,6 +342,7 @@ def _parse_modprobe_file_with_first_install(path):
     ambiguous_blacklist = False
     ambiguous_install = False
     first_install = None
+    confirmed_install_match = False
     has_options = False
     if state == "readable":
         lines, ambiguous_eof = _parse_modprobe_logical_lines(data)
@@ -359,6 +360,7 @@ def _parse_modprobe_file_with_first_install(path):
                         if first_install is None:
                             first_install = "unverified"
                     elif match_state == "match":
+                        confirmed_install_match = True
                         cmd = parts[2:]
                         if len(cmd) == 1 and cmd[0] in (
                             "/bin/false", "/usr/bin/false", "/bin/true", "/usr/bin/true"
@@ -389,7 +391,7 @@ def _parse_modprobe_file_with_first_install(path):
                         and (len(parts) >= 3 or (len(parts) == 2 and not last_tok_amb))
                         and _match_kmod_install_pattern(parts[1], "nvidia") != "no_match"):
                     has_unverified_install = True
-                    if not has_blacklist and first_install is None:
+                    if not has_blacklist and not confirmed_install_match:
                         ambiguous_install = True
                     if first_install is None:
                         first_install = "unverified"
@@ -401,7 +403,7 @@ def _parse_modprobe_file_with_first_install(path):
         "has_ambiguous_eof_escape": has_ambiguous_eof,
         "blacklists_stock_nvidia": has_blacklist or has_blocking_install,
         "has_nvidia_rs_options": has_options,
-    }, first_install, ambiguous_blacklist, ambiguous_install
+    }, first_install, confirmed_install_match, ambiguous_blacklist, ambiguous_install
 
 
 def _parse_modprobe_file(path):
@@ -459,6 +461,7 @@ def boot_policy(etc_root, policy_roots=None):
     nvdriver_ambiguous_blacklist = False
     nvdriver_ambiguous_install = False
     effective_install = None
+    effective_install_confirmed_match = False
     auto = False
     opts = False
 
@@ -485,7 +488,7 @@ def boot_policy(etc_root, policy_roots=None):
 
     for name in sorted(effective_modprobe):
         label, entry = effective_modprobe[name]
-        parsed, first_install, amb_blacklist, amb_install = _parse_modprobe_file_with_first_install(entry)
+        parsed, first_install, confirmed_match, amb_blacklist, amb_install = _parse_modprobe_file_with_first_install(entry)
         files[f"{label}/modprobe.d/{name}"] = parsed
         if parsed["has_blacklist_nvidia"]:
             has_blacklist = True
@@ -500,10 +503,12 @@ def boot_policy(etc_root, policy_roots=None):
         if label == "etc" and name == "nvdriver.conf":
             if amb_blacklist:
                 nvdriver_ambiguous_blacklist = True
-            if amb_install and effective_install is None:
+            if amb_install and not effective_install_confirmed_match:
                 nvdriver_ambiguous_install = True
         if effective_install is None and first_install is not None:
             effective_install = (label, name, first_install)
+        if confirmed_match:
+            effective_install_confirmed_match = True
 
     has_blocking_install = effective_install is not None and effective_install[2] == "blocking"
     has_unverified_install = effective_install is not None and effective_install[2] == "unverified"
@@ -522,8 +527,10 @@ def boot_policy(etc_root, policy_roots=None):
 
     bad_dir = any(s not in ("visible", "missing") for s in dir_states.values())
     bad_file = any(e["state"] != "readable" for e in files.values())
+    ambiguous_blacklist_affects_nv_bl = nvdriver_ambiguous_blacklist and not nv_bl
+    ambiguous_install_affects_nv_bl = nvdriver_ambiguous_install and not nv_bl
     half_applied = not (
-        bad_dir or bad_file or nvdriver_ambiguous_blacklist or nvdriver_ambiguous_install
+        bad_dir or bad_file or ambiguous_blacklist_affects_nv_bl or ambiguous_install_affects_nv_bl
     ) and auto != nv_bl
     if bad_dir or bad_file or has_unverified_install or has_ambiguous_eof:
         mode = "unverified"

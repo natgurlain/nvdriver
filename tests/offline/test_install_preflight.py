@@ -731,6 +731,40 @@ class PreflightTest(unittest.TestCase):
         (self.etc / "modprobe.d/nvdriver.conf").unlink()
         (self.etc / "modules-load.d/nvdriver.conf").unlink()
 
+        # Uncertain earlier install match does not shadow an ambiguous install in nvdriver.conf.
+        self.put(self.etc, "modprobe.d/00-uncertain.conf", "install nvid[a /bin/false\n")
+        self.put(self.etc, "modprobe.d/nvdriver.conf", "install nvidia /bin/false\\")
+        self.put(self.etc, "modules-load.d/nvdriver.conf", "nvidia_rs\n")
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertFalse(res["boot_policy"]["half_applied"])
+        self.assertFalse(any("half-applied" in w for w in res["warnings"]))
+        (self.etc / "modprobe.d/00-uncertain.conf").unlink()
+
+        # Confirmed earlier match with unverified command still shadows nvdriver.conf's ambiguous install.
+        self.put(
+            self.etc,
+            "modprobe.d/00-custom.conf",
+            "install nvidia /sbin/modprobe --ignore-install nvidia\n",
+        )
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertTrue(res["boot_policy"]["half_applied"])
+        self.assertTrue(any("half-applied" in w for w in res["warnings"]))
+        (self.etc / "modprobe.d/00-custom.conf").unlink()
+        (self.etc / "modules-load.d/nvdriver.conf").unlink()
+
+        # Definite blocking install in nvdriver.conf + trailing ambiguous blacklist at EOF
+        # without autoload still reports half_applied (nv_bl is already True).
+        self.put(self.etc, "modprobe.d/nvdriver.conf", "install nvidia /bin/false\nblacklist nvidia\\")
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertTrue(res["boot_policy"]["has_blocking_install_override"])
+        self.assertTrue(res["boot_policy"]["has_ambiguous_eof_escape"])
+        self.assertTrue(res["boot_policy"]["half_applied"])
+        self.assertTrue(any("half-applied" in w for w in res["warnings"]))
+        (self.etc / "modprobe.d/nvdriver.conf").unlink()
+
         # Repeated wildcards match cleanly without backtracking.
         self.assertEqual(
             preflight._match_kmod_install_pattern("*" * 30 + "x", "nvidia"),
