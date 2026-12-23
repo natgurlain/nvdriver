@@ -19,6 +19,7 @@ Checks production code under `src/nvidia/src/` and `src/nvidia/kernel/`
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 import json
@@ -55,16 +56,13 @@ BANNED_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
 
 _ALLOW_LINE_RE = re.compile(r"//\s*hygiene-allow:\s*\S+")
 _ALLOW_BLOCK_RE = re.compile(r"/\*\s*hygiene-allow:\s*(.*?)\*/", re.DOTALL)
-_ALLOW_HEADER_RE = re.compile(r"(?://|/\*)\s*hygiene-allow:\s*", re.IGNORECASE)
 _DIVERGENCE_CORE = r"stock\s+divergence\s+SD-\d+\b"
 _DIVERGENCE_RE = re.compile(rf"(?://|/\*)\s*{_DIVERGENCE_CORE}", re.IGNORECASE)
 _SAFETY_LINE_RE = re.compile(r"//\s*SAFETY:\s*\S+")
 _SAFETY_BLOCK_RE = re.compile(r"/\*\s*(?:\*\s*)?SAFETY:\s*(.*?)\*/", re.DOTALL)
 _UNSAFE_BLOCK_RE = re.compile(r"\bunsafe\s*\{")
 _UNSAFE_EXTERN_RE = re.compile(r'\bunsafe\s+extern\s+"[^"]*"\s*\{')
-_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
-_CFG_TEST_INLINE_RE = re.compile(r"\bcfg\s*\(\s*test\s*\)")
-_CFG_TEST_INNER_RE = re.compile(r"#!\s*\[[^\]]*\bcfg\s*\(\s*test\s*\)")
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _GUARDED_STR_MATCH_START_RE = re.compile(r'"#*\s*\bif\b')
 
 
@@ -872,219 +870,50 @@ def _inspect_safety_comment(
 
 @dataclass
 class DiffFileChange:
+    old_path: str | None = None
     added_lines: set[int] = field(default_factory=set)
     deletion_anchors: set[int] = field(default_factory=set)
-    safety_anchors: set[int] = field(default_factory=set)
-    allow_anchors: set[int] = field(default_factory=set)
-    cfg_test_outer_anchors: set[int] = field(default_factory=set)
-    cfg_test_inner_anchors: set[int] = field(default_factory=set)
-    cfg_test_inner_skips: dict[int, int] = field(default_factory=dict)
-    full_file: bool = False
+    hunks: list[tuple[int, int, int, int]] = field(default_factory=list)
 
 
-def _line_start_offset(text: str, lineno: int) -> int:
-    if lineno <= 1:
-        return 0
-    pos = 0
-    current = 1
-    while current < lineno:
-        nl = text.find("\n", pos)
-        if nl == -1:
-            return len(text)
-        pos = nl + 1
-        current += 1
-    return pos
-
-
-def _brace_depth_stats(masked: str) -> tuple[int, int]:
-    depth = 0
-    min_depth = 0
-    for ch in masked:
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth < min_depth:
-                min_depth = depth
-    return depth, min_depth
-
-
-def _expand_cfg_test_anchors(
-    masked: str,
-    outer_anchors: set[int],
-    inner_anchors: set[int],
-    inner_skips: dict[int, int] | None = None,
-) -> set[int]:
-    expanded: set[int] = set()
-    n = len(masked)
-    for ln in outer_anchors:
-        off = _line_start_offset(masked, ln)
-        if off < n:
-            end = _find_annotated_item_end(masked, off)
-            expanded.update(range(ln, _line_of(masked, max(off, end - 1)) + 1))
-    for ln in inner_anchors:
-        off = _line_start_offset(masked, ln)
-        depth = 0
-        skips_left = (inner_skips or {}).get(ln, 0)
-        open_brace: int | None = None
-        j = min(off, n) - 1
-        while j >= 0:
-            ch = masked[j]
-            if ch == "}":
-                depth += 1
-            elif ch == "{":
-                if depth == 0:
-                    if skips_left > 0:
-                        skips_left -= 1
-                    else:
-                        open_brace = j
-                        break
-                else:
-                    depth -= 1
-            j -= 1
-        if open_brace is None:
-            if n > 0:
-                expanded.update(range(1, _line_of(masked, n - 1) + 1))
+def _map_new_to_old_line(
+    new_ln: int, hunks: list[tuple[int, int, int, int]]
+) -> int | None:
+    """Map a 1-indexed line in the new file back to its old line, or None if added/modified."""
+    delta = 0
+    for _old_start, old_count, new_start, new_count in hunks:
+        if new_count > 0:
+            if new_start <= new_ln < new_start + new_count:
+                return None
+            if new_start + new_count <= new_ln:
+                delta += old_count - new_count
+            else:
+                break
         else:
-            close_brace = _find_matching_delim(masked, open_brace, "{", "}")
-            expanded.update(
-                range(
-                    _line_of(masked, open_brace),
-                    _line_of(masked, min(close_brace, max(0, n - 1))) + 1,
-                )
-            )
-    return expanded
+            if new_start < new_ln:
+                delta += old_count
+            else:
+                break
+    return new_ln + delta
 
 
-def _expand_modified_cfg_attrs(
-    masked: str,
-    added_lines: set[int],
-    deletion_anchors: set[int],
-) -> set[int]:
-    """Expand scope when a split multiline `#[cfg(...)]` or `#![cfg(...)]` is edited."""
-    expanded: set[int] = set()
-    n = len(masked)
-    i = 0
-    while i < n:
-        if masked[i] == "#" and i + 1 < n:
-            inner = False
-            p = i + 1
-            while p < n and masked[p] in " \t\r\n":
-                p += 1
-            if p < n and masked[p] == "!":
-                inner = True
-                p += 1
-                while p < n and masked[p] in " \t\r\n":
-                    p += 1
-            if p < n and masked[p] == "[":
-                end_attr = _find_matching_delim(masked, p, "[", "]")
-                if end_attr < n:
-                    a_start = _line_of(masked, i)
-                    a_end = _line_of(masked, end_attr)
-                    body = masked[p + 1 : end_attr].lstrip()
-                    if (
-                        a_start < a_end
-                        and body.startswith("cfg")
-                        and body[3:].lstrip().startswith("(")
-                    ):
-                        touched = any(a_start <= ln <= a_end for ln in added_lines) or any(
-                            a_start < d <= a_end for d in deletion_anchors
-                        )
-                        if touched:
-                            if inner:
-                                expanded.update(
-                                    _expand_cfg_test_anchors(masked, set(), {a_end})
-                                )
-                            else:
-                                end = _find_annotated_item_end(masked, end_attr + 1)
-                                expanded.update(
-                                    range(a_end, _line_of(masked, max(end_attr + 1, end - 1)) + 1)
-                                )
-                i = end_attr + 1 if end_attr < n else n
-                continue
-        i += 1
-    return expanded
-
-
-def scan_source(
+def _scan_source_spans(
     path: str,
     src: str,
     *,
     rule: str = "all",
     only_lines: set[int] | None = None,
-    diff_change: DiffFileChange | None = None,
-) -> list[Finding]:
-    """Scan a single Rust production source file and return hygiene findings."""
+) -> list[tuple[Finding, int, int]]:
+    """Scan a single Rust source file and return `(finding, span_start_ln, span_end_ln)`."""
     if rule not in ("all", "banned", "safety"):
         raise ValueError(f"unknown rule: {rule}")
-    if only_lines is not None and diff_change is not None:
-        raise ValueError("only_lines and diff_change are mutually exclusive")
 
     raw_lines = src.split("\n")
     masked, comments = mask_comments_and_strings(src)
     masked_lines = masked.split("\n")
     comments_by_end, comment_lines = _index_comments(src, comments)
     prod = mask_cfg_test_items(masked)
-    findings: list[Finding] = []
-
-    if only_lines is None and diff_change is not None and not diff_change.full_file:
-        cfg_lines = _expand_cfg_test_anchors(
-            masked,
-            diff_change.cfg_test_outer_anchors,
-            diff_change.cfg_test_inner_anchors,
-            diff_change.cfg_test_inner_skips,
-        )
-        cfg_lines |= _expand_modified_cfg_attrs(
-            masked, diff_change.added_lines, diff_change.deletion_anchors
-        )
-        banned_lines: set[int] | None = diff_change.added_lines | diff_change.allow_anchors | cfg_lines
-        safety_lines: set[int] | None = diff_change.added_lines | diff_change.safety_anchors | cfg_lines
-        # Deletions or marker edits inside surviving standalone multiline comments
-        # (e.g. removing only the reason line, rewriting `/* hygiene-allow:` to
-        # `/* note:`, or editing the closing `*/` line) must re-check affected code.
-        if diff_change.deletion_anchors or diff_change.allow_anchors or diff_change.added_lines:
-            for s, e, _kind in comments:
-                c_start = _line_of(src, s)
-                c_end = _line_of(src, e)
-                if c_start >= c_end:
-                    continue
-                is_standalone = (
-                    not masked_lines[c_start - 1].strip()
-                    and not masked_lines[c_end - 1].strip()
-                )
-                if not is_standalone:
-                    continue
-                c_text = src[s:e]
-                has_deleted_allow = any(c_start < d <= c_end for d in diff_change.allow_anchors)
-                has_deletion_inside = any(c_start < d <= c_end for d in diff_change.deletion_anchors)
-                has_added_inside = any(c_start <= a <= c_end for a in diff_change.added_lines)
-                if "SAFETY:" in c_text and has_deletion_inside:
-                    safety_lines.add(c_end)
-                if has_deleted_allow or (
-                    bool(_ALLOW_HEADER_RE.search(c_text) or _DIVERGENCE_RE.search(c_text))
-                    and (has_deletion_inside or has_added_inside)
-                ):
-                    banned_lines.add(c_end)
-                    banned_lines.add(c_end + 1)
-        # Inserting line(s) between a standalone exemption/SAFETY comment and the
-        # following code invalidates its previous-line scope; re-check that code.
-        for ln in diff_change.added_lines:
-            prev = ln - 1
-            if prev >= 1 and prev not in diff_change.added_lines and not masked_lines[prev - 1].strip():
-                after = ln
-                while after in diff_change.added_lines:
-                    after += 1
-                for s, e, kind in comments_by_end.get(prev, ()):
-                    if masked_lines[_line_of(src, s) - 1].strip():
-                        continue
-                    c_text = src[s:e]
-                    if _comment_has_allow(c_text, kind):
-                        banned_lines.add(after)
-                    if _comment_has_safety(c_text, kind):
-                        safety_lines.add(after)
-    else:
-        banned_lines = only_lines
-        safety_lines = only_lines
+    items: list[tuple[Finding, int, int]] = []
 
     if rule in ("all", "banned"):
         seen_banned: set[tuple[int, str]] = set()
@@ -1099,7 +928,7 @@ def scan_source(
                 end_ln = _line_of(prod, max(span_start, span_end - 1))
                 if (start_ln, check_name) in seen_banned:
                     continue
-                if banned_lines is not None and banned_lines.isdisjoint(
+                if only_lines is not None and only_lines.isdisjoint(
                     range(start_ln, end_ln + 1)
                 ):
                     continue
@@ -1109,13 +938,17 @@ def scan_source(
                 ):
                     continue
                 seen_banned.add((start_ln, check_name))
-                findings.append(
-                    Finding(
-                        path=path,
-                        line=start_ln,
-                        rule="banned",
-                        check=check_name,
-                        message=f"disallowed kernel-Rust pattern `{check_name}` ({advice})",
+                items.append(
+                    (
+                        Finding(
+                            path=path,
+                            line=start_ln,
+                            rule="banned",
+                            check=check_name,
+                            message=f"disallowed kernel-Rust pattern `{check_name}` ({advice})",
+                        ),
+                        start_ln,
+                        end_ln,
                     )
                 )
 
@@ -1123,22 +956,26 @@ def scan_source(
         for extern_c_lines in extern_by_mod.values():
             if len(extern_c_lines) <= 1:
                 continue
-            if banned_lines is None:
+            if only_lines is None:
                 flagged = extern_c_lines[1:]
             else:
-                flagged = [ln for ln in extern_c_lines if ln in banned_lines]
+                flagged = [ln for ln in extern_c_lines if ln in only_lines]
             for lineno in flagged:
                 if not _has_allow_comment(src, masked_lines, comments_by_end, lineno):
-                    findings.append(
-                        Finding(
-                            path=path,
-                            line=lineno,
-                            rule="banned",
-                            check="repeated_extern_c",
-                            message=(
-                                "multiple `unsafe extern \"C\"` blocks in one module "
-                                "(consolidate declarations into a single block)"
+                    items.append(
+                        (
+                            Finding(
+                                path=path,
+                                line=lineno,
+                                rule="banned",
+                                check="repeated_extern_c",
+                                message=(
+                                    "multiple `unsafe extern \"C\"` blocks in one module "
+                                    "(consolidate declarations into a single block)"
+                                ),
                             ),
+                            lineno,
+                            lineno,
                         )
                     )
 
@@ -1163,27 +1000,67 @@ def scan_source(
             )
             if has_safety:
                 continue
-            if safety_lines is not None and safety_lines.isdisjoint(
+            if only_lines is not None and only_lines.isdisjoint(
                 range(header_start_line, end_ln + 1)
             ):
-                deleted_inside = (
-                    only_lines is None
-                    and diff_change is not None
-                    and any(lineno < d <= end_ln for d in diff_change.deletion_anchors)
-                )
-                if not deleted_inside:
-                    continue
-            findings.append(
-                Finding(
-                    path=path,
-                    line=lineno,
-                    rule="safety",
-                    check="missing_safety_comment",
-                    message="`unsafe {` block is missing a non-empty `// SAFETY:` comment above it",
+                continue
+            items.append(
+                (
+                    Finding(
+                        path=path,
+                        line=lineno,
+                        rule="safety",
+                        check="missing_safety_comment",
+                        message="`unsafe {` block is missing a non-empty `// SAFETY:` comment above it",
+                    ),
+                    lineno,
+                    end_ln,
                 )
             )
 
-    findings.sort(key=lambda f: (f.path, f.line, f.rule, f.check))
+    items.sort(key=lambda item: (item[0].path, item[0].line, item[0].rule, item[0].check))
+    return items
+
+
+def scan_source(
+    path: str,
+    src: str,
+    *,
+    rule: str = "all",
+    only_lines: set[int] | None = None,
+) -> list[Finding]:
+    """Scan a single Rust production source file and return hygiene findings."""
+    return [f for f, _, _ in _scan_source_spans(path, src, rule=rule, only_lines=only_lines)]
+
+
+def _scan_diff_entry(
+    path: str,
+    new_src: str,
+    old_src: str | None,
+    change: DiffFileChange,
+    rule: str,
+) -> list[Finding]:
+    """Compare new findings against the base revision so only new or touched findings fail."""
+    if old_src is None:
+        return scan_source(path, new_src, rule=rule)
+    old_counts = Counter(
+        (f.line, f.rule, f.check) for f in scan_source(path, old_src, rule=rule)
+    )
+    findings: list[Finding] = []
+    for finding, span_start, span_end in _scan_source_spans(path, new_src, rule=rule):
+        old_ln = _map_new_to_old_line(finding.line, change.hunks)
+        touched = not change.added_lines.isdisjoint(range(span_start, span_end + 1)) or (
+            finding.rule == "safety"
+            and any(span_start < d <= span_end for d in change.deletion_anchors)
+        )
+        if old_ln is None or touched:
+            findings.append(finding)
+            continue
+        key = (old_ln, finding.rule, finding.check)
+        if old_counts[key] > 0:
+            old_counts[key] -= 1
+            continue
+        findings.append(finding)
     return findings
 
 
@@ -1233,117 +1110,89 @@ def _unquote_git_path(raw: str, *, strip_prefix: str = "b/") -> str:
 
 
 def parse_git_diff_changes(diff_text: str) -> dict[str, DiffFileChange]:
-    """Parse added lines, deletion provenance anchors, and newly eligible renames."""
+    """Parse old paths, hunk mappings, added lines, and deletion anchors from unified diff."""
     changes: dict[str, DiffFileChange] = {}
     current_path: str | None = None
-    pending_rename_from: str | None = None
-    in_hunk = False
-    hunk_start_line = 0
-    hunk_after_line = 0
-    hunk_deleted_lines: list[str] = []
-    hunk_added_lines: list[str] = []
+    pending_old_path: str | None = None
+    in_copy = False
+    old_rem = 0
+    new_rem = 0
 
-    def _flush_hunk() -> None:
-        nonlocal in_hunk, hunk_deleted_lines, hunk_added_lines
-        if in_hunk and current_path is not None and hunk_deleted_lines:
-            deleted_blob = "\n".join(hunk_deleted_lines)
-            change = changes.setdefault(current_path, DiffFileChange())
-            change.deletion_anchors.add(hunk_after_line)
-            if "SAFETY:" in deleted_blob:
-                change.safety_anchors.add(hunk_after_line)
-            if _ALLOW_HEADER_RE.search(deleted_blob) or _DIVERGENCE_RE.search(deleted_blob):
-                change.allow_anchors.add(hunk_after_line)
-            if _CFG_TEST_INLINE_RE.search(deleted_blob):
-                masked_deleted, _ = mask_comments_and_strings(deleted_blob)
-                m_inner = _CFG_TEST_INNER_RE.search(masked_deleted)
-                if m_inner is not None:
-                    if hunk_start_line == hunk_after_line:
-                        change.cfg_test_inner_anchors.add(hunk_start_line)
-                    else:
-                        masked_added, _ = mask_comments_and_strings("\n".join(hunk_added_lines))
-                        pre_net, _ = _brace_depth_stats(masked_deleted[: m_inner.start()])
-                        post_net, post_min = _brace_depth_stats(masked_deleted[m_inner.end() :])
-                        added_net, added_min = _brace_depth_stats(masked_added)
-                        pre_open = max(0, pre_net)
-                        if (
-                            pre_open > 0
-                            and post_min <= -pre_open
-                            and post_net <= -pre_open
-                            and added_min >= 0
-                            and added_net == 0
-                        ):
-                            # Entire #![cfg(test)] block was replaced by a balanced block;
-                            # added_lines already covers the replacement.
-                            pass
-                        elif (
-                            pre_open > 0
-                            and post_min >= 0
-                            and added_min >= 0
-                            and added_net >= pre_open
-                        ):
-                            change.cfg_test_inner_anchors.add(hunk_after_line)
-                            skip_inner = added_net - pre_open
-                            if skip_inner > 0:
-                                change.cfg_test_inner_skips[hunk_after_line] = max(
-                                    change.cfg_test_inner_skips.get(hunk_after_line, 0),
-                                    skip_inner,
-                                )
-                        else:
-                            change.cfg_test_inner_anchors.add(hunk_start_line)
-                elif _CFG_TEST_INLINE_RE.search(masked_deleted):
-                    change.cfg_test_outer_anchors.add(hunk_start_line)
-                    change.cfg_test_outer_anchors.add(hunk_after_line)
-        in_hunk = False
-        hunk_deleted_lines = []
-        hunk_added_lines = []
-
-    for line in diff_text.splitlines():
+    for raw_line in diff_text.split("\n"):
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+        if old_rem > 0 or new_rem > 0:
+            if line.startswith("\\"):
+                continue
+            if line.startswith("-") and old_rem > 0:
+                old_rem -= 1
+                continue
+            if line.startswith("+") and new_rem > 0:
+                new_rem -= 1
+                continue
+            if line.startswith(" ") and old_rem > 0 and new_rem > 0:
+                old_rem -= 1
+                new_rem -= 1
+                continue
+            old_rem = 0
+            new_rem = 0
         if line.startswith("diff --git "):
-            _flush_hunk()
             current_path = None
-            pending_rename_from = None
+            pending_old_path = None
+            in_copy = False
+            continue
+        if line.startswith("copy from "):
+            pending_old_path = None
+            in_copy = True
+            continue
+        if line.startswith("copy to "):
+            dest = _unquote_git_path(line[8:], strip_prefix="")
+            if dest:
+                change = changes.setdefault(dest, DiffFileChange())
+                change.old_path = None
+                current_path = dest
+            pending_old_path = None
             continue
         if line.startswith("rename from "):
-            _flush_hunk()
-            pending_rename_from = _unquote_git_path(line[12:], strip_prefix="")
+            pending_old_path = _unquote_git_path(line[12:], strip_prefix="") or None
+            in_copy = False
             continue
         if line.startswith("rename to "):
-            _flush_hunk()
             dest = _unquote_git_path(line[10:], strip_prefix="")
-            if (
-                pending_rename_from
-                and not is_production_rust_path(pending_rename_from)
-                and is_production_rust_path(dest)
-            ):
-                changes.setdefault(dest, DiffFileChange()).full_file = True
-            pending_rename_from = None
+            if dest:
+                change = changes.setdefault(dest, DiffFileChange())
+                change.old_path = pending_old_path
+                current_path = dest
+            pending_old_path = None
+            continue
+        if line.startswith("--- "):
+            pending_old_path = (
+                None if in_copy else (_unquote_git_path(line[4:], strip_prefix="a/") or None)
+            )
             continue
         if line.startswith("+++ "):
-            _flush_hunk()
-            decoded = _unquote_git_path(line[4:])
+            decoded = _unquote_git_path(line[4:], strip_prefix="b/")
             current_path = decoded if decoded else None
+            if current_path is not None:
+                change = changes.setdefault(current_path, DiffFileChange())
+                if not in_copy and change.old_path is None:
+                    change.old_path = pending_old_path
             continue
         hunk = _HUNK_RE.match(line)
         if hunk and current_path is not None:
-            _flush_hunk()
-            start = int(hunk.group(1))
-            count = int(hunk.group(2)) if hunk.group(2) is not None else 1
-            if count > 0:
-                changes.setdefault(current_path, DiffFileChange()).added_lines.update(
-                    range(start, start + count)
+            old_start = int(hunk.group(1))
+            old_count = int(hunk.group(2)) if hunk.group(2) is not None else 1
+            new_start = int(hunk.group(3))
+            new_count = int(hunk.group(4)) if hunk.group(4) is not None else 1
+            change = changes.setdefault(current_path, DiffFileChange())
+            change.hunks.append((old_start, old_count, new_start, new_count))
+            if new_count > 0:
+                change.added_lines.update(range(new_start, new_start + new_count))
+            if old_count > 0:
+                change.deletion_anchors.add(
+                    new_start + new_count if new_count > 0 else new_start + 1
                 )
-                hunk_start_line = start
-                hunk_after_line = start + count
-            else:
-                hunk_start_line = start + 1
-                hunk_after_line = start + 1
-            in_hunk = True
-            continue
-        if in_hunk and line.startswith("-"):
-            hunk_deleted_lines.append(line[1:])
-        elif in_hunk and line.startswith("+"):
-            hunk_added_lines.append(line[1:])
-    _flush_hunk()
+            old_rem = old_count
+            new_rem = new_count
     return changes
 
 
@@ -1387,17 +1236,21 @@ def _git_diff_changes(
     )
 
 
-def _git_read_staged(repo_root: Path, rel: str) -> str:
+def _git_read_revision(repo_root: Path, rev: str, rel: str) -> str:
+    spec = f":{rel}" if rev == "" else f"{rev}:{rel}"
     proc = subprocess.run(
-        ["git", "show", f":{rel}"],
+        ["git", "show", "--end-of-options", spec],
         cwd=repo_root,
         capture_output=True,
         check=False,
     )
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"git show :{rel} failed (rc={proc.returncode}): {err}")
-    return proc.stdout.decode("utf-8")
+        raise RuntimeError(f"git show {spec} failed (rc={proc.returncode}): {err}")
+    try:
+        return proc.stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RuntimeError(f"git show {spec} is not valid UTF-8: {exc}") from exc
 
 
 def _git_staged_paths(repo_root: Path) -> set[str]:
@@ -1565,7 +1418,8 @@ def _scan_diff_files(
     diff_map: dict[str, DiffFileChange],
     explicit_set: set[str] | None,
     rule: str,
-    read_source: Callable[[str], str | None],
+    read_new: Callable[[str], str | None],
+    read_old: Callable[[str], str | None],
 ) -> list[Finding]:
     findings: list[Finding] = []
     for rel, change in sorted(diff_map.items()):
@@ -1573,21 +1427,15 @@ def _scan_diff_files(
             continue
         if explicit_set is not None and rel not in explicit_set:
             continue
-        if not change.full_file and not (
-            change.added_lines
-            or change.deletion_anchors
-            or change.safety_anchors
-            or change.allow_anchors
-            or change.cfg_test_outer_anchors
-            or change.cfg_test_inner_anchors
-        ):
+        new_src = read_new(rel)
+        if new_src is None:
             continue
-        src = read_source(rel)
-        if src is None:
-            continue
-        findings.extend(
-            scan_source(rel, src, rule=rule, diff_change=None if change.full_file else change)
+        old_src = (
+            read_old(change.old_path)
+            if change.old_path and is_production_rust_path(change.old_path)
+            else None
         )
+        findings.extend(_scan_diff_entry(rel, new_src, old_src, change, rule))
     return findings
 
 
@@ -1632,7 +1480,8 @@ def main(argv: list[str] | None = None) -> int:
                 diff_map,
                 explicit_set,
                 args.rule,
-                lambda rel: _git_read_staged(repo_root, rel),
+                lambda rel: _git_read_revision(repo_root, "", rel),
+                lambda old_rel: _git_read_revision(repo_root, "HEAD", old_rel),
             )
         elif args.diff_base is not None:
             diff_map = _git_diff_changes(repo_root, False, args.diff_base)
@@ -1642,6 +1491,7 @@ def main(argv: list[str] | None = None) -> int:
                 explicit_set,
                 args.rule,
                 _read_worktree,
+                lambda old_rel: _git_read_revision(repo_root, args.diff_base, old_rel),
             )
         else:
             for rel in _collect_paths(repo_root, args.paths):

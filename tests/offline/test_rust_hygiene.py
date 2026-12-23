@@ -741,7 +741,9 @@ class RustHygieneTests(unittest.TestCase):
             subprocess.run(["git", "add", "."], cwd=repo, check=True)
 
             # Direct helper returns decoded UTF-8 cleanly.
-            self.assertIn("café à", hygiene._git_read_staged(repo, "src/nvidia/src/utf8.rs"))
+            self.assertIn(
+                "café à", hygiene._git_read_revision(repo, "", "src/nvidia/src/utf8.rs")
+            )
 
             # Subprocess under LC_ALL=C and PYTHONUTF8=0 must scan cleanly (exit 1), not crash (exit 2).
             env = dict(os.environ)
@@ -1122,15 +1124,47 @@ class RustHygieneTests(unittest.TestCase):
             {"src/nvidia/src/cfg_comb.rs": {1}},
         )
         changes = hygiene.parse_git_diff_changes(diff)
-        self.assertEqual(changes["src/nvidia/src/a.rs"].safety_anchors, {2})
-        self.assertEqual(changes["src/nvidia/src/allow.rs"].allow_anchors, {2})
-        self.assertEqual(changes["src/nvidia/src/cfg.rs"].cfg_test_outer_anchors, {1})
-        self.assertEqual(changes["src/nvidia/src/cfg_comb.rs"].cfg_test_outer_anchors, {1, 2})
-        self.assertEqual(changes["src/nvidia/src/cfg_inner.rs"].cfg_test_inner_anchors, {2})
-        self.assertEqual(changes["src/nvidia/src/sd.rs"].allow_anchors, {2})
-        self.assertEqual(changes["src/nvidia/src/prose.rs"].allow_anchors, set())
-        self.assertEqual(changes["src/nvidia/src/top.rs"].safety_anchors, set())
-        self.assertEqual(changes["src/nvidia/src/top.rs"].allow_anchors, set())
+        self.assertEqual(changes["src/nvidia/src/a.rs"].added_lines, set())
+        self.assertEqual(changes["src/nvidia/src/a.rs"].deletion_anchors, {2})
+        self.assertEqual(changes["src/nvidia/src/cfg_comb.rs"].added_lines, {1})
+        self.assertEqual(changes["src/nvidia/src/cfg_comb.rs"].deletion_anchors, {2})
+        self.assertEqual(changes["src/nvidia/src/cfg_comb.rs"].hunks, [(1, 2, 1, 1)])
+        self.assertIsNone(
+            hygiene._map_new_to_old_line(1, changes["src/nvidia/src/cfg_comb.rs"].hunks)
+        )
+        self.assertEqual(
+            hygiene._map_new_to_old_line(2, changes["src/nvidia/src/cfg_comb.rs"].hunks),
+            3,
+        )
+        self.assertEqual(
+            hygiene._map_new_to_old_line(3, changes["src/nvidia/src/a.rs"].hunks),
+            4,
+        )
+
+        # Added hunk line beginning with `++ ` (emitted as `+++ ...`) must not hijack header parsing.
+        spoof_diff = (
+            "diff --git a/src/nvidia/src/a.rs b/src/nvidia/src/a.rs\n"
+            "--- a/src/nvidia/src/a.rs\n"
+            "+++ b/src/nvidia/src/a.rs\n"
+            "@@ -2,0 +3,1 @@\n"
+            "+++ b/src/nvidia/src/other.rs\n"
+            "@@ -4,0 +6,1 @@\n"
+            "+    unsafe { *r }\n"
+        )
+        spoof_changes = hygiene.parse_git_diff_changes(spoof_diff)
+        self.assertEqual(set(spoof_changes.keys()), {"src/nvidia/src/a.rs"})
+        self.assertEqual(spoof_changes["src/nvidia/src/a.rs"].added_lines, {3, 6})
+        self.assertEqual(
+            spoof_changes["src/nvidia/src/a.rs"].hunks,
+            [(2, 0, 3, 1), (4, 0, 6, 1)],
+        )
+        self.assertIsNone(
+            hygiene._map_new_to_old_line(6, spoof_changes["src/nvidia/src/a.rs"].hunks)
+        )
+        self.assertEqual(
+            hygiene._map_new_to_old_line(7, spoof_changes["src/nvidia/src/a.rs"].hunks),
+            5,
+        )
 
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
@@ -1457,6 +1491,42 @@ class RustHygieneTests(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
+            split_cfg_attr = src_dir / "split_cfg_attr.rs"
+            split_cfg_attr.write_text(
+                "#[cfg(\n"
+                "    test\n"
+                ")]\n"
+                "pub fn f(a: &mut [u8]) { a.fill(0); }\n",
+                encoding="utf-8",
+            )
+            reindent_prod_cfg = src_dir / "reindent_prod_cfg.rs"
+            reindent_prod_cfg.write_text(
+                "#[cfg(\n"
+                '    feature = "gpu"\n'
+                ")]\n"
+                "pub fn f(a: &mut [u8]) {\n"
+                "    a.fill(0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            closing_line_allow = src_dir / "closing_line_allow.rs"
+            closing_line_allow.write_text(
+                "pub fn f(a: &mut [u8]) {\n"
+                "    /* hygiene-allow:\n"
+                "       reviewed fill\n"
+                "     */ a.fill(0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            closing_line_safety = src_dir / "closing_line_safety.rs"
+            closing_line_safety.write_text(
+                "pub fn g(p: *const u8) -> u8 {\n"
+                "    /* SAFETY:\n"
+                "       p is valid\n"
+                "     */ unsafe { *p }\n"
+                "}\n",
+                encoding="utf-8",
+            )
             subprocess.run(["git", "add", "."], cwd=repo, check=True)
             subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
 
@@ -1584,11 +1654,47 @@ class RustHygieneTests(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
+            # 15. Rewriting split #[cfg(\n    test -> #[cfg_attr(\n    test, allow(dead_code) rescans body.
+            split_cfg_attr.write_text(
+                "#[cfg_attr(\n"
+                "    test, allow(dead_code)\n"
+                ")]\n"
+                "pub fn f(a: &mut [u8]) { a.fill(0); }\n",
+                encoding="utf-8",
+            )
+            # 16. Reindenting predicate inside production #[cfg(...)] must not flag untouched fill.
+            reindent_prod_cfg.write_text(
+                "#[cfg(\n"
+                '        feature = "gpu"\n'
+                ")]\n"
+                "pub fn f(a: &mut [u8]) {\n"
+                "    a.fill(0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # 17. Deleting reason inside multiline allow comment whose closing line holds consumer.
+            closing_line_allow.write_text(
+                "pub fn f(a: &mut [u8]) {\n"
+                "    /* hygiene-allow:\n"
+                "     */ a.fill(0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # 18. Deleting reason inside multiline SAFETY comment whose closing line holds consumer.
+            closing_line_safety.write_text(
+                "pub fn g(p: *const u8) -> u8 {\n"
+                "    /* SAFETY:\n"
+                "     */ unsafe { *p }\n"
+                "}\n",
+                encoding="utf-8",
+            )
             subprocess.run(["git", "add", "."], cwd=repo, check=True)
 
             expected = [
                 ("src/nvidia/src/allow_close_edit.rs", 4, "fill"),
                 ("src/nvidia/src/allow_rewrite.rs", 5, "fill"),
+                ("src/nvidia/src/closing_line_allow.rs", 3, "fill"),
+                ("src/nvidia/src/closing_line_safety.rs", 3, "missing_safety_comment"),
                 ("src/nvidia/src/crate_comment_brace.rs", 2, "fill"),
                 ("src/nvidia/src/crate_inner.rs", 2, "fill"),
                 ("src/nvidia/src/detach.rs", 4, "fill"),
@@ -1598,6 +1704,7 @@ class RustHygieneTests(unittest.TestCase):
                 ("src/nvidia/src/mod_rename.rs", 4, "fill"),
                 ("src/nvidia/src/mod_rename.rs", 6, "fill"),
                 ("src/nvidia/src/split_cfg.rs", 5, "missing_safety_comment"),
+                ("src/nvidia/src/split_cfg_attr.rs", 4, "fill"),
                 ("src/nvidia/src/unsafe_body.rs", 2, "missing_safety_comment"),
             ]
             for args in (
