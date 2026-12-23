@@ -633,10 +633,11 @@ class PreflightTest(unittest.TestCase):
         self.assertTrue(res["boot_policy"]["blacklists_stock_nvidia"])
         self.assertTrue(res["boot_policy"]["has_nvidia_rs_options"])
 
-        # Trailing lone backslash at EOF is dropped without breaking the directive.
+        # Trailing lone backslash at EOF is preserved as part of the token (kmod freadline_wrapped),
+        # unlike backslash followed by LF which is a line continuation.
         self.put(self.etc, "modprobe.d/10-esc.conf", "blacklist nvidia\\")
         res = self.report()
-        self.assertTrue(res["boot_policy"]["has_blacklist_nvidia"])
+        self.assertFalse(res["boot_policy"]["has_blacklist_nvidia"])
 
         # Raw CRLF matches kmod freadline_wrapped: backslash before \r escapes \r,
         # so it does NOT continue the line onto the next physical line.
@@ -788,6 +789,88 @@ class PreflightTest(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 preflight.boot_policy(self.etc, policy_roots=bad)
+
+    def test_boot_policy_dotfiles_wildcards_install_precedence_and_vendor_nvdriver(self):
+        usr_lib_root = self.root / "usr_lib"
+        roots = [("etc", self.etc), ("usr/lib", usr_lib_root)]
+
+        def collect_roots():
+            return preflight.collect(
+                "6.12-test",
+                self.build,
+                self.sys,
+                self.fw,
+                lambda _: "/fake/tool",
+                self.etc,
+                policy_roots=roots,
+            )
+
+        # Hidden dotfiles are ignored in both modprobe.d and modules-load.d.
+        self.put(self.etc, "modprobe.d/.nvidia.conf", "blacklist nvidia\n")
+        self.put(self.etc, "modules-load.d/.nvidia_rs.conf", "nvidia_rs\n")
+        res = collect_roots()
+        self.assertEqual(res["boot_policy"]["mode"], "unconfigured")
+        self.assertFalse(res["boot_policy"]["has_blacklist_nvidia"])
+        self.assertFalse(res["boot_policy"]["autoloads_nvidia_rs"])
+        self.assertEqual(res["boot_policy"]["files"], {})
+
+        # Wildcard install patterns match nvidia via fnmatch; blacklist stays exact.
+        self.put(self.etc, "modprobe.d/10-wild.conf", "blacklist nvidia*\ninstall nvidia_uvm /bin/false\n")
+        res = collect_roots()
+        self.assertFalse(res["boot_policy"]["has_blacklist_nvidia"])
+        self.assertFalse(res["boot_policy"]["has_blocking_install_override"])
+        self.put(self.etc, "modprobe.d/10-wild.conf", "install nvidia* /bin/false\n")
+        res = collect_roots()
+        self.assertTrue(res["boot_policy"]["has_blocking_install_override"])
+        self.assertTrue(res["boot_policy"]["blacklists_stock_nvidia"])
+        self.put(self.etc, "modprobe.d/10-wild.conf", "install nvid?a /bin/false\n")
+        self.assertTrue(collect_roots()["boot_policy"]["has_blocking_install_override"])
+
+        # Global filename precedence: 00-local.conf unverified hook shadows 90-vendor.conf blocking hook,
+        # while per-file observations remain intact.
+        (self.etc / "modprobe.d/10-wild.conf").unlink()
+        self.put(self.etc, "modprobe.d/00-local.conf", "install nvidia /sbin/modprobe --ignore-install nvidia\n")
+        self.put(usr_lib_root, "modprobe.d/90-vendor.conf", "install nvidia /bin/false\n")
+        res = collect_roots()
+        policy = res["boot_policy"]
+        self.assertTrue(policy["has_unverified_install_override"])
+        self.assertFalse(policy["has_blocking_install_override"])
+        self.assertFalse(policy["blacklists_stock_nvidia"])
+        self.assertFalse(any("Blocking install override for nvidia" in w for w in res["warnings"]))
+        self.assertTrue(any("Unverified install override for nvidia" in w for w in res["warnings"]))
+        self.assertTrue(policy["files"]["usr/lib/modprobe.d/90-vendor.conf"]["has_blocking_install_override"])
+
+        # Reverse order: 00-block.conf shadows 90-hook.conf.
+        (self.etc / "modprobe.d/00-local.conf").unlink()
+        (usr_lib_root / "modprobe.d/90-vendor.conf").unlink()
+        self.put(self.etc, "modprobe.d/00-block.conf", "install nvidia /bin/false\n")
+        self.put(usr_lib_root, "modprobe.d/90-hook.conf", "install nvidia /sbin/modprobe --ignore-install nvidia\n")
+        res = collect_roots()
+        policy = res["boot_policy"]
+        self.assertTrue(policy["has_blocking_install_override"])
+        self.assertFalse(policy["has_unverified_install_override"])
+        self.assertTrue(policy["blacklists_stock_nvidia"])
+        self.assertEqual(policy["mode"], "stock_blacklisted_external")
+
+        # First matching install line within a single file wins.
+        (self.etc / "modprobe.d/00-block.conf").unlink()
+        (usr_lib_root / "modprobe.d/90-hook.conf").unlink()
+        self.put(
+            self.etc,
+            "modprobe.d/20-multi.conf",
+            "install nvidia /sbin/modprobe --ignore-install nvidia\ninstall nvidia /bin/false\n",
+        )
+        res = collect_roots()
+        self.assertTrue(res["boot_policy"]["has_unverified_install_override"])
+        self.assertFalse(res["boot_policy"]["has_blocking_install_override"])
+        self.assertTrue(res["boot_policy"]["files"]["etc/modprobe.d/20-multi.conf"]["has_blocking_install_override"])
+
+        # Vendor usr/lib/modprobe.d/nvdriver.conf is external policy, not half_applied installer state.
+        (self.etc / "modprobe.d/20-multi.conf").unlink()
+        self.put(usr_lib_root, "modprobe.d/nvdriver.conf", "blacklist nvidia\n")
+        res = collect_roots()
+        self.assertEqual(res["boot_policy"]["mode"], "stock_blacklisted_external")
+        self.assertFalse(res["boot_policy"]["half_applied"])
 
     def test_summary_cli_output(self):
         self.prepared()

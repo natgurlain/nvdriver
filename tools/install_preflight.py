@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Read-only installation diagnostics; no driver loading, sudo or system writes."""
 import argparse
+import fnmatch
 import json
 import os
 from pathlib import Path
@@ -231,6 +232,7 @@ def _iter_modprobe_logical_lines(data):
                 buf.append(nxt)
                 i += 2
                 continue
+            buf.append("\\")
             i += 1
             continue
         if ch == "\n":
@@ -248,11 +250,12 @@ def _iter_modprobe_logical_lines(data):
             yield stripped
 
 
-def _parse_modprobe_file(path):
+def _parse_modprobe_file_with_first_install(path):
     state, data = _read_policy_file(path)
     has_blacklist = False
     has_blocking_install = False
     has_unverified_install = False
+    first_install = None
     has_options = False
     if state == "readable":
         for line in _iter_modprobe_logical_lines(data):
@@ -261,14 +264,18 @@ def _parse_modprobe_file(path):
                 mod = parts[1].replace("-", "_")
                 if parts[0] == "blacklist" and mod == "nvidia":
                     has_blacklist = True
-                elif parts[0] == "install" and mod == "nvidia" and len(parts) >= 3:
+                elif parts[0] == "install" and len(parts) >= 3 and fnmatch.fnmatchcase("nvidia", mod):
                     cmd = parts[2:]
                     if len(cmd) == 1 and cmd[0] in (
                         "/bin/false", "/usr/bin/false", "/bin/true", "/usr/bin/true"
                     ):
                         has_blocking_install = True
+                        if first_install is None:
+                            first_install = "blocking"
                     else:
                         has_unverified_install = True
+                        if first_install is None:
+                            first_install = "unverified"
                 elif parts[0] == "options" and mod == "nvidia_rs":
                     has_options = True
     return {
@@ -278,7 +285,11 @@ def _parse_modprobe_file(path):
         "has_unverified_install_override": has_unverified_install,
         "blacklists_stock_nvidia": has_blacklist or has_blocking_install,
         "has_nvidia_rs_options": has_options,
-    }
+    }, first_install
+
+
+def _parse_modprobe_file(path):
+    return _parse_modprobe_file_with_first_install(path)[0]
 
 
 def _parse_modules_load_file(path):
@@ -323,13 +334,12 @@ def boot_policy(etc_root, policy_roots=None):
     roots = _resolve_policy_roots(etc_root, policy_roots)
     files = {}
     dir_states = {}
-    seen_modprobe = set()
-    seen_modules_load = set()
+    effective_modprobe = {}
+    effective_modules_load = {}
     nv_bl = False
     ext_bl = False
     has_blacklist = False
-    has_blocking_install = False
-    has_unverified_install = False
+    effective_install = None
     auto = False
     opts = False
 
@@ -339,36 +349,50 @@ def boot_policy(etc_root, policy_roots=None):
         dir_states[f"{label}/modprobe.d"] = mp_vis
         if mp_vis == "visible":
             for entry in mp_entries:
-                if not entry.name.endswith(".conf") or entry.name in seen_modprobe:
+                if (entry.name.startswith(".") or not entry.name.endswith(".conf")
+                        or entry.name in effective_modprobe):
                     continue
-                seen_modprobe.add(entry.name)
-                parsed = _parse_modprobe_file(entry)
-                files[f"{label}/modprobe.d/{entry.name}"] = parsed
-                if entry.name == "nvdriver.conf":
-                    nv_bl = parsed["blacklists_stock_nvidia"]
-                elif parsed["blacklists_stock_nvidia"]:
-                    ext_bl = True
-                if parsed["has_blacklist_nvidia"]:
-                    has_blacklist = True
-                if parsed["has_blocking_install_override"]:
-                    has_blocking_install = True
-                if parsed["has_unverified_install_override"]:
-                    has_unverified_install = True
-                if parsed["has_nvidia_rs_options"]:
-                    opts = True
+                effective_modprobe[entry.name] = (label, entry)
 
         ml_dir = root / "modules-load.d"
         ml_entries, ml_vis = directory_entries(ml_dir)
         dir_states[f"{label}/modules-load.d"] = ml_vis
         if ml_vis == "visible":
             for entry in ml_entries:
-                if not entry.name.endswith(".conf") or entry.name in seen_modules_load:
+                if (entry.name.startswith(".") or not entry.name.endswith(".conf")
+                        or entry.name in effective_modules_load):
                     continue
-                seen_modules_load.add(entry.name)
-                parsed = _parse_modules_load_file(entry)
-                files[f"{label}/modules-load.d/{entry.name}"] = parsed
-                if parsed["autoloads_nvidia_rs"]:
-                    auto = True
+                effective_modules_load[entry.name] = (label, entry)
+
+    for name in sorted(effective_modprobe):
+        label, entry = effective_modprobe[name]
+        parsed, first_install = _parse_modprobe_file_with_first_install(entry)
+        files[f"{label}/modprobe.d/{name}"] = parsed
+        if parsed["has_blacklist_nvidia"]:
+            has_blacklist = True
+            if label == "etc" and name == "nvdriver.conf":
+                nv_bl = True
+            else:
+                ext_bl = True
+        if parsed["has_nvidia_rs_options"]:
+            opts = True
+        if effective_install is None and first_install is not None:
+            effective_install = (label, name, first_install)
+
+    has_blocking_install = effective_install is not None and effective_install[2] == "blocking"
+    has_unverified_install = effective_install is not None and effective_install[2] == "unverified"
+    if has_blocking_install:
+        if effective_install[0] == "etc" and effective_install[1] == "nvdriver.conf":
+            nv_bl = True
+        else:
+            ext_bl = True
+
+    for name in sorted(effective_modules_load):
+        label, entry = effective_modules_load[name]
+        parsed = _parse_modules_load_file(entry)
+        files[f"{label}/modules-load.d/{name}"] = parsed
+        if parsed["autoloads_nvidia_rs"]:
+            auto = True
 
     bad_dir = any(s not in ("visible", "missing") for s in dir_states.values())
     bad_file = any(e["state"] not in ("readable", "missing") for e in files.values())
