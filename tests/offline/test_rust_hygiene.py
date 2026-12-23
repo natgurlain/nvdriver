@@ -582,6 +582,56 @@ class RustHygieneTests(unittest.TestCase):
                 2,
             )
 
+            # Directory alias without trailing slash resolves to indexed descendants.
+            src_alias = repo / "src_alias"
+            src_alias.symlink_to(repo / "src/nvidia/src")
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(repo), "--staged", "src_alias"]),
+                1,
+            )
+            # Symlinked repo_root passed without trailing slash finds staged violations.
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(link_root), "--staged", str(link_root)]),
+                1,
+            )
+            # Out-of-repo directory alias without trailing slash exits 2.
+            outside_alias = repo / "outside_alias"
+            outside_alias.symlink_to(outside_sub)
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(repo), "--staged", "outside_alias"]),
+                2,
+            )
+            # Replacing staged file a.rs with a symlink to a directory preserves a.rs index identity.
+            bad.unlink()
+            bad.symlink_to(outside_sub)
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(repo), "--staged", "src/nvidia/src/a.rs"]),
+                1,
+            )
+            # Trailing slash on a regular staged file fails cleanly with exit 2.
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(repo), "--staged", "src/nvidia/src/b.rs/"]),
+                2,
+            )
+            # Replacing a directory containing indexed files with a symlink preserves index identity.
+            sub_dir = repo / "src/nvidia/src/sub"
+            sub_dir.mkdir()
+            (sub_dir / "nested.rs").write_text(
+                "pub fn bad(p: *const u32) -> u32 { unsafe { *p } }\n", encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "src/nvidia/src/sub/nested.rs"], cwd=repo, check=True)
+            (sub_dir / "nested.rs").unlink()
+            sub_dir.rmdir()
+            sub_dir.symlink_to(outside_sub)
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(repo), "--staged", "src/nvidia/src/sub"]),
+                1,
+            )
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(repo), "--staged", "src/nvidia/src/sub/"]),
+                1,
+            )
+
     def test_non_ascii_filename_under_ascii_stdout(self):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)

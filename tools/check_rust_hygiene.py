@@ -833,17 +833,34 @@ def _match_staged_explicit_paths(
     repo_root: Path, explicit: list[str], index_paths: set[str]
 ) -> set[str]:
     resolved_root = repo_root.resolve()
+    separators = tuple(sep for sep in (os.sep, os.altsep) if sep)
     matched: set[str] = set()
     for raw in explicit:
         p = Path(raw)
         base = p if p.is_absolute() else (resolved_root / raw)
-        has_trailing_sep = raw.endswith(("/", "\\"))
-        if has_trailing_sep or p.name in ("", ".", ".."):
+        has_trailing_sep = raw.endswith(separators)
+        if p.name in ("", ".", ".."):
             candidate = base.resolve(strict=False)
         else:
             # Resolve parent directories so symlink/.. traversals stay POSIX-accurate
-            # while keeping the final path component's index identity (e.g. a.rs -> b.rs).
-            candidate = base.parent.resolve(strict=False) / base.name
+            # while keeping index identity for staged files and indexed directories.
+            parent_candidate = base.parent.resolve(strict=False) / base.name
+            try:
+                parent_rel = parent_candidate.relative_to(resolved_root).as_posix().rstrip("/")
+            except ValueError:
+                parent_rel = None
+            has_indexed_descendant = parent_rel is not None and any(
+                path.startswith(f"{parent_rel}/") for path in index_paths
+            )
+            is_indexed_entry = parent_rel in index_paths and not has_trailing_sep
+            if (
+                not is_indexed_entry
+                and not has_indexed_descendant
+                and parent_candidate.is_symlink()
+            ):
+                candidate = parent_candidate.resolve(strict=False)
+            else:
+                candidate = parent_candidate
         rel = candidate.relative_to(resolved_root).as_posix().rstrip("/")
         if rel in ("", "."):
             hits = set(index_paths)
@@ -855,7 +872,9 @@ def _match_staged_explicit_paths(
             hits = {
                 path for path in index_paths if path == rel or path.startswith(prefix)
             }
-        if not hits and not os.path.lexists(candidate):
+        if not hits and (
+            not os.path.lexists(candidate) or (has_trailing_sep and not candidate.is_dir())
+        ):
             raise FileNotFoundError(f"explicit path not found: {raw}")
         matched.update(path for path in hits if is_production_rust_path(path))
     return matched
