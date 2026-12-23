@@ -1402,7 +1402,12 @@ def _git_read_revision(repo_root: Path, rev: str, rel: str) -> str:
         raise RuntimeError(f"git show {spec} is not valid UTF-8: {exc}") from exc
 
 
-def _decode_nul_paths(stdout: bytes) -> set[str]:
+def _git_staged_paths(repo_root: Path) -> set[str]:
+    stdout = _run_git(
+        repo_root,
+        ["ls-files", "-z", "--cached", "--", *DEFAULT_ROOTS],
+        context="git ls-files",
+    )
     return {
         entry.decode("utf-8", errors="surrogateescape")
         for entry in stdout.split(b"\x00")
@@ -1410,22 +1415,23 @@ def _decode_nul_paths(stdout: bytes) -> set[str]:
     }
 
 
-def _git_staged_paths(repo_root: Path) -> set[str]:
+def _git_tree_modes(repo_root: Path, rev: str) -> dict[str, str]:
     stdout = _run_git(
         repo_root,
-        ["ls-files", "-z", "--cached", "--", *DEFAULT_ROOTS],
-        context="git ls-files",
-    )
-    return _decode_nul_paths(stdout)
-
-
-def _git_tree_paths(repo_root: Path, rev: str) -> set[str]:
-    stdout = _run_git(
-        repo_root,
-        ["ls-tree", "-r", "-z", "--name-only", "--end-of-options", rev, "--", *DEFAULT_ROOTS],
+        ["ls-tree", "-r", "-z", "--end-of-options", rev, "--", *DEFAULT_ROOTS],
         context=f"git ls-tree {rev}",
     )
-    return _decode_nul_paths(stdout)
+    modes: dict[str, str] = {}
+    for entry in stdout.split(b"\x00"):
+        if not entry:
+            continue
+        meta, sep, raw_path = entry.partition(b"\t")
+        if not sep:
+            continue
+        mode = meta.split(b" ", 1)[0].decode("ascii", errors="replace")
+        rel = raw_path.decode("utf-8", errors="surrogateescape")
+        modes[rel] = mode
+    return modes
 
 
 def _write_line(stream: TextIO, text: str) -> None:
@@ -1652,11 +1658,18 @@ def main(argv: list[str] | None = None) -> int:
                 lambda old_rel: _git_read_revision(repo_root, args.diff_base, old_rel),
             )
             if explicit_set:
-                tracked = _git_staged_paths(repo_root) | _git_tree_paths(
-                    repo_root, args.diff_base
-                )
+                base_modes = _git_tree_modes(repo_root, args.diff_base)
+                tracked = _git_staged_paths(repo_root) | set(base_modes)
                 for rel in sorted(explicit_set):
-                    if rel in diff_map or rel in tracked or not is_production_rust_path(rel):
+                    if rel in diff_map or not is_production_rust_path(rel):
+                        continue
+                    file_path = repo_root / rel
+                    symlink_to_regular = (
+                        base_modes.get(rel) == "120000"
+                        and not file_path.is_symlink()
+                        and file_path.is_file()
+                    )
+                    if rel in tracked and not symlink_to_regular:
                         continue
                     src = _read_worktree(rel)
                     if src is not None:

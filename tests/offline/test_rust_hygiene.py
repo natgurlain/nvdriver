@@ -2324,6 +2324,77 @@ class RustHygieneTests(unittest.TestCase):
                     expected_findings,
                 )
 
+    def test_diff_base_symlink_to_regular_conversion_and_unchanged_symlink(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            src_dir = repo / "src/nvidia/src"
+            src_dir.mkdir(parents=True)
+
+            legacy = src_dir / "legacy.rs"
+            legacy.write_text(
+                "pub fn legacy(p: *const u32) -> u32 {\n"
+                "    unsafe { *p }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (src_dir / "kept_link.rs").symlink_to("legacy.rs")
+            converted = src_dir / "converted.rs"
+            converted.symlink_to("legacy.rs")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
+
+            # 1. Unchanged tracked symlink remains excluded.
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = hygiene.main(
+                    ["--repo-root", str(repo), "--diff-base", "HEAD", "--json", "src/nvidia/src/kept_link.rs"]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue()), [])
+
+            # 2. Unstaged symlink -> regular file conversion gets a full scan.
+            converted.unlink()
+            converted.write_text(
+                "pub fn converted(p: *const u32) -> u32 {\n"
+                "    unsafe { *p }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = hygiene.main(
+                    ["--repo-root", str(repo), "--diff-base", "HEAD", "--json", "src/nvidia/src/converted.rs"]
+                )
+            self.assertEqual(rc, 1)
+            self.assertEqual(
+                [(item["path"], item["line"], item["check"]) for item in json.loads(buf.getvalue())],
+                [("src/nvidia/src/converted.rs", 2, "missing_safety_comment")],
+            )
+
+            # 3. Staged conversion + unchanged symlink passed together flags only converted.rs.
+            subprocess.run(["git", "add", "src/nvidia/src/converted.rs"], cwd=repo, check=True)
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = hygiene.main(
+                    [
+                        "--repo-root",
+                        str(repo),
+                        "--diff-base",
+                        "HEAD",
+                        "--json",
+                        "src/nvidia/src/kept_link.rs",
+                        "src/nvidia/src/converted.rs",
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            self.assertEqual(
+                [(item["path"], item["line"], item["check"]) for item in json.loads(buf.getvalue())],
+                [("src/nvidia/src/converted.rs", 2, "missing_safety_comment")],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
