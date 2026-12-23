@@ -166,16 +166,22 @@ def pci_iommu_group(entry, sys_root):
                 "isolated_nvidia_only": None, "non_nvidia_siblings": []}
     non_nvidia = []
     unidentified = False
+    self_present = False
     for sibling in siblings:
+        if sibling.name == entry.name:
+            self_present = True
         vendor = read_text(sys_root / "bus/pci/devices" / sibling.name / "vendor")
         if vendor is None:
             unidentified = True
         elif vendor != "0x10de":
             non_nvidia.append(sibling.name)
+    if not self_present:
+        return {"group": group, "visibility": visibility,
+                "isolated_nvidia_only": None, "non_nvidia_siblings": []}
     non_nvidia.sort()
     if non_nvidia:
         isolated = False
-    elif unidentified or not siblings:
+    elif unidentified:
         isolated = None
     else:
         isolated = True
@@ -201,10 +207,60 @@ def vfio_status(sys_root):
     }
 
 
+MAX_POLICY_FILE_BYTES = 1024 * 1024
+
+
+def _dev_null_rdev():
+    try:
+        st = os.stat("/dev/null")
+    except OSError:
+        return None
+    return st.st_rdev if stat.S_ISCHR(st.st_mode) else None
+
+
+_DEV_NULL_RDEV = _dev_null_rdev()
+
+
+def _is_dev_null_stat(st):
+    return (
+        _DEV_NULL_RDEV is not None
+        and stat.S_ISCHR(st.st_mode)
+        and st.st_rdev == _DEV_NULL_RDEV
+    )
+
+
+def _classify_policy_stat(st):
+    if _is_dev_null_stat(st):
+        return "dev_null"
+    if stat.S_ISREG(st.st_mode):
+        return "regular"
+    return "unavailable"
+
+
 def _read_policy_file(path):
     try:
-        with path.open("rb") as handle:
-            data = handle.read().decode("utf-8")
+        kind = _classify_policy_stat(os.stat(path))
+        if kind == "dev_null":
+            return "readable", ""
+        if kind != "regular":
+            return "unavailable", ""
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(path, flags)
+        try:
+            handle = os.fdopen(fd, "rb")
+        except Exception:
+            os.close(fd)
+            raise
+        with handle:
+            kind = _classify_policy_stat(os.fstat(handle.fileno()))
+            if kind == "dev_null":
+                return "readable", ""
+            if kind != "regular":
+                return "unavailable", ""
+            raw = handle.read(MAX_POLICY_FILE_BYTES + 1)
+            if len(raw) > MAX_POLICY_FILE_BYTES:
+                return "unavailable", ""
+            data = raw.decode("utf-8")
     except FileNotFoundError:
         return "missing", ""
     except PermissionError:
@@ -459,12 +515,25 @@ def _resolve_policy_roots(etc_root, policy_roots):
     return (("etc", etc_root),)
 
 
+def _collect_effective_conf_files(roots, subdir, dir_states):
+    effective = {}
+    for label, root in roots:
+        entries, vis = directory_entries(root / subdir)
+        dir_states[f"{label}/{subdir}"] = vis
+        if vis != "visible":
+            continue
+        for entry in entries:
+            if (entry.name.startswith(".") or not entry.name.endswith(".conf")
+                    or entry.name in effective):
+                continue
+            effective[entry.name] = (label, entry)
+    return effective
+
+
 def boot_policy(etc_root, policy_roots=None):
     roots = _resolve_policy_roots(etc_root, policy_roots)
     files = {}
     dir_states = {}
-    effective_modprobe = {}
-    effective_modules_load = {}
     nv_bl = False
     ext_bl = False
     has_blacklist = False
@@ -478,26 +547,8 @@ def boot_policy(etc_root, policy_roots=None):
     auto = False
     opts = False
 
-    for label, root in roots:
-        modprobe_dir = root / "modprobe.d"
-        mp_entries, mp_vis = directory_entries(modprobe_dir)
-        dir_states[f"{label}/modprobe.d"] = mp_vis
-        if mp_vis == "visible":
-            for entry in mp_entries:
-                if (entry.name.startswith(".") or not entry.name.endswith(".conf")
-                        or entry.name in effective_modprobe):
-                    continue
-                effective_modprobe[entry.name] = (label, entry)
-
-        ml_dir = root / "modules-load.d"
-        ml_entries, ml_vis = directory_entries(ml_dir)
-        dir_states[f"{label}/modules-load.d"] = ml_vis
-        if ml_vis == "visible":
-            for entry in ml_entries:
-                if (entry.name.startswith(".") or not entry.name.endswith(".conf")
-                        or entry.name in effective_modules_load):
-                    continue
-                effective_modules_load[entry.name] = (label, entry)
+    effective_modprobe = _collect_effective_conf_files(roots, "modprobe.d", dir_states)
+    effective_modules_load = _collect_effective_conf_files(roots, "modules-load.d", dir_states)
 
     for name in sorted(effective_modprobe):
         label, entry = effective_modprobe[name]

@@ -3,6 +3,7 @@
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -475,6 +476,25 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual(gpu["iommu"]["non_nvidia_siblings"], [])
         self.assertFalse(any("shares IOMMU group" in w for w in result["warnings"]))
 
+    def test_iommu_missing_self_member_is_unverified(self):
+        self._add_pci_dev("0000:01:00.0", "0x10de", "0x2702", "0x030000", None, group=None)
+        self._add_pci_dev("0000:02:00.0", "0x10de", "0x2702", "0x030000", None, group=41)
+        (self.sys / "bus/pci/devices/0000:01:00.0/iommu_group").symlink_to(
+            self.sys / "kernel/iommu_groups/41"
+        )
+        result = self.report()
+        gpu = next(g for g in result["pci"]["nvidia_functions"] if g["bdf"] == "0000:01:00.0")
+        self.assertIsNone(gpu["iommu"]["isolated_nvidia_only"])
+        self.assertEqual(gpu["iommu"]["non_nvidia_siblings"], [])
+        self.assertTrue(any("0000:01:00.0" in w and "could not be verified" in w for w in result["warnings"]))
+
+        # Even if group 41 lists a non-NVIDIA device, missing self stays unverified.
+        self._add_pci_dev("0000:00:01.0", "0x8086", "0x1901", "0x060400", "pcieport", group=41)
+        result = self.report()
+        gpu = next(g for g in result["pci"]["nvidia_functions"] if g["bdf"] == "0000:01:00.0")
+        self.assertIsNone(gpu["iommu"]["isolated_nvidia_only"])
+        self.assertEqual(gpu["iommu"]["non_nvidia_siblings"], [])
+
     def test_iommu_missing_warns_only_with_nvidia_gpus(self):
         self.assertFalse(any("IOMMU groups are not visible" in w for w in self.report()["warnings"]))
         self._add_pci_dev("0000:01:00.0", "0x10de")
@@ -535,12 +555,12 @@ class PreflightTest(unittest.TestCase):
 
     def test_boot_policy_permission_error_is_inaccessible(self):
         path = self.put(self.etc, "modprobe.d/nvdriver.conf", "options nvidia_rs runtime_engines=1\n")
-        original = Path.open
-        def open_deny(self_path, *args, **kwargs):
-            if self_path == path:
+        original = os.open
+        def open_deny(target, *args, **kwargs):
+            if Path(target) == path:
                 raise PermissionError("denied")
-            return original(self_path, *args, **kwargs)
-        with mock.patch.object(Path, "open", open_deny):
+            return original(target, *args, **kwargs)
+        with mock.patch.object(preflight.os, "open", open_deny):
             res = self.report()
         self.assertEqual(res["boot_policy"]["mode"], "unverified")
         self.assertEqual(res["boot_policy"]["files"]["etc/modprobe.d/nvdriver.conf"]["state"], "inaccessible")
@@ -966,14 +986,14 @@ class PreflightTest(unittest.TestCase):
         # Inaccessible higher-precedence file masks lower-precedence file and forces unverified.
         self.put(self.etc, "modprobe.d/50-vendor.conf", "options nvidia_rs a=1\n")
         self.put(usr_lib_root, "modprobe.d/50-vendor.conf", "blacklist nvidia\n")
-        original_open = Path.open
+        original_open = os.open
 
-        def open_deny(self_path, *args, **kwargs):
-            if self_path == self.etc / "modprobe.d/50-vendor.conf":
+        def open_deny(target, *args, **kwargs):
+            if Path(target) == self.etc / "modprobe.d/50-vendor.conf":
                 raise PermissionError("denied")
-            return original_open(self_path, *args, **kwargs)
+            return original_open(target, *args, **kwargs)
 
-        with mock.patch.object(Path, "open", open_deny):
+        with mock.patch.object(preflight.os, "open", open_deny):
             res = collect_roots()
         self.assertEqual(res["boot_policy"]["mode"], "unverified")
         self.assertTrue(res["boot_policy"]["unreadable"])
@@ -1122,18 +1142,79 @@ class PreflightTest(unittest.TestCase):
         (usr_lib_root / "modprobe.d/00-vendor.conf").unlink()
         (self.etc / "modprobe.d/90-local.conf").unlink()
         vanishing = self.put(self.etc, "modprobe.d/50-vanish.conf", "# masked\n")
-        original_open = Path.open
+        original_open = os.open
 
-        def open_vanish(self_path, *args, **kwargs):
-            if self_path == vanishing:
+        def open_vanish(target, *args, **kwargs):
+            if Path(target) == vanishing:
                 raise FileNotFoundError("vanished")
-            return original_open(self_path, *args, **kwargs)
+            return original_open(target, *args, **kwargs)
 
-        with mock.patch.object(Path, "open", open_vanish):
+        with mock.patch.object(preflight.os, "open", open_vanish):
             res = collect_roots()
         self.assertEqual(res["boot_policy"]["mode"], "unverified")
         self.assertTrue(res["boot_policy"]["unreadable"])
         self.assertEqual(res["boot_policy"]["files"]["etc/modprobe.d/50-vanish.conf"]["state"], "missing")
+
+    def test_boot_policy_special_files_and_dev_null_masking(self):
+        usr_lib_root = self.root / "usr_lib"
+        roots = [("etc", self.etc), ("usr/lib", usr_lib_root)]
+
+        def collect_roots():
+            return preflight.collect(
+                "6.12-test",
+                self.build,
+                self.sys,
+                self.fw,
+                lambda _: "/fake/tool",
+                self.etc,
+                policy_roots=roots,
+            )
+
+        # /dev/null masks lower-precedence modprobe.d and modules-load.d files cleanly.
+        self.put(usr_lib_root, "modprobe.d/50-vendor.conf", "blacklist nvidia\n")
+        self.put(usr_lib_root, "modules-load.d/nvdriver.conf", "nvidia_rs\n")
+        (self.etc / "modprobe.d").mkdir(parents=True, exist_ok=True)
+        (self.etc / "modules-load.d").mkdir(parents=True, exist_ok=True)
+        (self.etc / "modprobe.d/50-vendor.conf").symlink_to("/dev/null")
+        (self.etc / "modules-load.d/nvdriver.conf").symlink_to("/dev/null")
+        res = collect_roots()
+        policy = res["boot_policy"]
+        self.assertEqual(policy["mode"], "unconfigured")
+        self.assertFalse(policy["unreadable"])
+        self.assertFalse(policy["has_blacklist_nvidia"])
+        self.assertFalse(policy["autoloads_nvidia_rs"])
+        self.assertEqual(policy["files"]["etc/modprobe.d/50-vendor.conf"]["state"], "readable")
+        self.assertEqual(policy["files"]["etc/modules-load.d/nvdriver.conf"]["state"], "readable")
+
+        # FIFO is rejected without blocking on open().
+        fifo_path = self.etc / "modprobe.d/60-fifo.conf"
+        os.mkfifo(fifo_path)
+        res = collect_roots()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertTrue(res["boot_policy"]["unreadable"])
+        self.assertEqual(res["boot_policy"]["files"]["etc/modprobe.d/60-fifo.conf"]["state"], "unavailable")
+        fifo_path.unlink()
+
+        # Symlink to /dev/zero is rejected without unbounded reads.
+        if Path("/dev/zero").exists():
+            zero_path = self.etc / "modprobe.d/70-zero.conf"
+            zero_path.symlink_to("/dev/zero")
+            res = collect_roots()
+            self.assertEqual(res["boot_policy"]["mode"], "unverified")
+            self.assertTrue(res["boot_policy"]["unreadable"])
+            self.assertEqual(res["boot_policy"]["files"]["etc/modprobe.d/70-zero.conf"]["state"], "unavailable")
+            zero_path.unlink()
+
+        # Exact boundary (MAX_POLICY_FILE_BYTES) is accepted; +1 byte is rejected as unavailable.
+        big_path = self.etc / "modprobe.d/80-big.conf"
+        big_path.write_bytes(b"#" * preflight.MAX_POLICY_FILE_BYTES)
+        res = collect_roots()
+        self.assertEqual(res["boot_policy"]["files"]["etc/modprobe.d/80-big.conf"]["state"], "readable")
+        big_path.write_bytes(b"#" * (preflight.MAX_POLICY_FILE_BYTES + 1))
+        res = collect_roots()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertTrue(res["boot_policy"]["unreadable"])
+        self.assertEqual(res["boot_policy"]["files"]["etc/modprobe.d/80-big.conf"]["state"], "unavailable")
 
     def test_summary_cli_output(self):
         self.prepared()
