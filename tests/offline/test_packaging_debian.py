@@ -58,9 +58,9 @@ def _non_comment_lines(text: str) -> list[str]:
 
 def _extract_install_sh_udev_rules(install_sh_text: str) -> str:
     match = re.search(
-        r"/etc/udev/rules\.d/70-nvdriver\.rules[^\n]*<<'EOF'\n(.*?)\nEOF",
+        r"/etc/udev/rules\.d/70-nvdriver\.rules[^\n]*<<'EOF'\n(.*?)\nEOF$",
         install_sh_text,
-        re.DOTALL,
+        re.DOTALL | re.MULTILINE,
     )
     assert match is not None, "could not locate 70-nvdriver.rules heredoc in install.sh"
     return match.group(1)
@@ -404,6 +404,12 @@ class DebianPackagingTests(unittest.TestCase):
         )
         self.assertIn("nvdriver-dkms", gen.stdout.splitlines()[0])
         self.assertEqual(_non_comment_lines(gen.stdout), _non_comment_lines(expected_rules))
+        self.assertEqual(
+            _extract_install_sh_udev_rules(
+                "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\nA=1\nEOF_NOTE=1\nB=2\nEOF\n"
+            ),
+            "A=1\nEOF_NOTE=1\nB=2",
+        )
 
         with tempfile.TemporaryDirectory() as td:
             bad_cases = {
@@ -415,6 +421,10 @@ class DebianPackagingTests(unittest.TestCase):
                 "unterm.sh": "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\nA=1\n",
                 "empty.sh": "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\nEOF\n",
                 "double_quoted.sh": 'tee /etc/udev/rules.d/70-nvdriver.rules <<"EOF"\nA=1\nEOF\n',
+                "extra_double_quoted.sh": (
+                    "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\nA=1\nEOF\n"
+                    'tee /etc/udev/rules.d/70-nvdriver.rules <<"EOF"\nB=2\nEOF\n'
+                ),
                 "comments_only.sh": "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\n# just a comment\n\nEOF\n",
             }
             for name, content in bad_cases.items():
