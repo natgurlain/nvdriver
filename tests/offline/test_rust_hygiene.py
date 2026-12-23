@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -423,6 +424,120 @@ class RustHygieneTests(unittest.TestCase):
             )
             self.assertEqual(
                 hygiene.main(["--repo-root", str(repo), "src/nvidia/srx"]), 2
+            )
+
+    def test_nested_generics_in_cfg_test_field(self):
+        nested_src = (
+            "pub struct S {\n"
+            "    #[cfg(test)]\n"
+            "    test: Option<Option<u32>>,\n"
+            "    prod: [u8; u32::from_le_bytes([0; 4]) as usize],\n"
+            "}\n"
+            "pub struct S3 {\n"
+            "    #[cfg(test)]\n"
+            "    test: Option<Option<Option<u32>>>,\n"
+            "    prod: [u8; u32::from_le_bytes([0; 4]) as usize],\n"
+            "}\n"
+        )
+        findings = hygiene.scan_source("src/nvidia/src/a.rs", nested_src, rule="banned")
+        self.assertEqual(
+            [(f.line, f.check) for f in findings],
+            [(4, "from_le_bytes"), (9, "from_le_bytes")],
+        )
+
+    def test_git_diff_ignores_mnemonic_and_noprefix_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            target = repo / "src/nvidia/src/sample.rs"
+            target.parent.mkdir(parents=True)
+            target.write_text("pub fn ok() {}\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
+
+            target.write_text(
+                "pub fn ok() {}\n"
+                "pub fn bad(p: *const u32) -> u32 { unsafe { *p } }\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+
+            for key in ("diff.mnemonicPrefix", "diff.noprefix"):
+                subprocess.run(["git", "config", key, "true"], cwd=repo, check=True)
+                self.assertEqual(
+                    hygiene.main(["--repo-root", str(repo), "--staged"]), 1
+                )
+                self.assertEqual(
+                    hygiene.main(["--repo-root", str(repo), "--diff-base", "HEAD"]), 1
+                )
+                subprocess.run(["git", "config", "--unset", key], cwd=repo, check=True)
+
+    def test_staged_utf8_source_under_c_locale(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            target = repo / "src/nvidia/src/utf8.rs"
+            target.parent.mkdir(parents=True)
+            target.write_text(
+                "// café à\n"
+                "pub fn bad(p: *const u32) -> u32 { unsafe { *p } }\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+
+            # Direct helper returns decoded UTF-8 cleanly.
+            self.assertIn("café à", hygiene._git_read_staged(repo, "src/nvidia/src/utf8.rs"))
+
+            # Subprocess under LC_ALL=C and PYTHONUTF8=0 must scan cleanly (exit 1), not crash (exit 2).
+            env = dict(os.environ)
+            env["LC_ALL"] = "C"
+            env["PYTHONUTF8"] = "0"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools/check_rust_hygiene.py"),
+                    "--repo-root",
+                    str(repo),
+                    "--staged",
+                ],
+                env=env,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr.decode("utf-8", errors="replace"))
+            self.assertIn(b"missing_safety_comment", proc.stdout)
+
+    def test_staged_relative_explicit_path_canonicalization(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            target = repo / "src/nvidia/src/a.rs"
+            target.parent.mkdir(parents=True)
+            target.write_text(
+                "pub fn bad(p: *const u32) -> u32 { unsafe { *p } }\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+
+            traversing = f"../{repo.name}/src/nvidia/src/a.rs"
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(repo), "--staged", traversing]), 1
+            )
+            # Still matches when deleted from worktree after staging.
+            target.unlink()
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(repo), "--staged", traversing]), 1
+            )
+            # Escaping repo root fails cleanly with exit 2.
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(repo), "--staged", "../outside.rs"]), 2
             )
 
 

@@ -455,7 +455,10 @@ def mask_cfg_test_items(masked: str) -> str:
                             if c == "<" and nxt in ("<", "="):
                                 k += 2
                                 continue
-                            if c == ">" and nxt in (">", "="):
+                            if c == ">" and nxt == "=":
+                                k += 2
+                                continue
+                            if c == ">" and nxt == ">" and angle == 0:
                                 k += 2
                                 continue
                             if c == "<":
@@ -759,7 +762,17 @@ def parse_git_diff_added_lines(diff_text: str) -> dict[str, set[int]]:
 
 
 def _git_diff_lines(repo_root: Path, staged: bool, diff_base: str | None) -> dict[str, set[int]]:
-    cmd = ["git", "-c", "core.quotePath=false", "diff", "--unified=0", "--diff-filter=AMCR", "--no-color"]
+    cmd = [
+        "git",
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--unified=0",
+        "--diff-filter=AMCR",
+        "--no-color",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ]
     if staged:
         cmd.append("--cached")
     elif diff_base is not None:
@@ -781,12 +794,12 @@ def _git_read_staged(repo_root: Path, rel: str) -> str:
         ["git", "show", f":{rel}"],
         cwd=repo_root,
         capture_output=True,
-        text=True,
         check=False,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"git show :{rel} failed (rc={proc.returncode}): {proc.stderr.strip()}")
-    return proc.stdout
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git show :{rel} failed (rc={proc.returncode}): {err}")
+    return proc.stdout.decode("utf-8")
 
 
 def _git_staged_paths(repo_root: Path) -> set[str]:
@@ -813,12 +826,8 @@ def _match_staged_explicit_paths(
     matched: set[str] = set()
     for raw in explicit:
         p = Path(raw)
-        if p.is_absolute():
-            rel = p.resolve().relative_to(resolved_root).as_posix()
-        else:
-            rel = os.path.normpath(raw).replace("\\", "/")
-            if rel.startswith("./"):
-                rel = rel[2:]
+        candidate = p.resolve() if p.is_absolute() else (resolved_root / p).resolve()
+        rel = candidate.relative_to(resolved_root).as_posix()
         rel = rel.rstrip("/")
         if rel in ("", "."):
             hits = set(index_paths)
@@ -827,7 +836,7 @@ def _match_staged_explicit_paths(
             hits = {
                 path for path in index_paths if path == rel or path.startswith(prefix)
             }
-        if not hits and not (repo_root / raw).exists():
+        if not hits and not candidate.exists():
             raise FileNotFoundError(f"explicit path not found: {raw}")
         matched.update(path for path in hits if is_production_rust_path(path))
     return matched
