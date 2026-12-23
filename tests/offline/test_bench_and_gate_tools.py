@@ -308,6 +308,71 @@ class TestLlamaAndPerfBench(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, f"py_compile failed for {rel}: {proc.stderr}")
 
+    @staticmethod
+    def _find_deleted_closure_vars(src: str, filename: str = "<fixture>") -> list[tuple[str, list[str]]]:
+        tree = ast.parse(src, filename=filename)
+        table = symtable.symtable(src, filename, "exec")
+
+        def _index_fn_scopes(st):
+            scopes = {}
+            for ch in st.get_children():
+                if isinstance(ch, symtable.Function):
+                    key = (ch.get_name(), ch.get_lineno())
+                    scopes.setdefault(key, []).append(ch)
+                for k, v in _index_fn_scopes(ch).items():
+                    scopes.setdefault(k, []).extend(v)
+            return scopes
+
+        def _child_free_vars(st):
+            frees = set()
+            for ch in st.get_children():
+                if isinstance(ch, symtable.Function):
+                    frees.update(ch.get_frees())
+                elif ch.get_type() == "class":
+                    frees.update(_child_free_vars(ch))
+            return frees
+
+        def _del_target_names(target):
+            if isinstance(target, ast.Name):
+                return {target.id}
+            if isinstance(target, (ast.Tuple, ast.List)):
+                names = set()
+                for elt in target.elts:
+                    names.update(_del_target_names(elt))
+                return names
+            return set()
+
+        def _collect_direct_dels(stmts):
+            dels = set()
+            for s in stmts:
+                if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                    continue
+                if isinstance(s, ast.Delete):
+                    for t in s.targets:
+                        dels.update(_del_target_names(t))
+                for ch in ast.iter_child_nodes(s):
+                    if not isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                        dels.update(_collect_direct_dels([ch]))
+            return dels
+
+        fn_scopes = _index_fn_scopes(table)
+        deleted_free = []
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            direct_dels = _collect_direct_dels(node.body)
+            if not direct_dels:
+                continue
+            matches = fn_scopes.get((node.name, node.lineno), [])
+            if len(matches) != 1:
+                raise AssertionError(
+                    f"expected unique symtable scope for {node.name} at line {node.lineno}, got {len(matches)}"
+                )
+            bad = sorted(direct_dels & _child_free_vars(matches[0]))
+            if bad:
+                deleted_free.append((node.name, bad))
+        return sorted(deleted_free)
+
     def test_no_undefined_or_deleted_closure_vars_in_perf_bench_and_hbm_gate(self):
         import builtins
 
@@ -317,7 +382,6 @@ class TestLlamaAndPerfBench(unittest.TestCase):
         for rel in ("tools/perf_bench.py", "tools/hbm_gate.py"):
             path = REPO / rel
             src = path.read_text(encoding="utf-8")
-            tree = ast.parse(src, filename=str(path))
             table = symtable.symtable(src, str(path), "exec")
             mod_bound = {
                 s.get_name()
@@ -340,55 +404,69 @@ class TestLlamaAndPerfBench(unittest.TestCase):
 
             walk_sym(table, mod_bound)
             self.assertEqual(undef, [], f"{rel} has undefined names: {undef}")
-
-            # Check no function deletes a variable captured by a nested closure.
-            deleted_free = []
-            for node in ast.walk(tree):
-                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    continue
-                direct_dels = set()
-                child_loads = set()
-
-                def collect_dels(stmts):
-                    for s in stmts:
-                        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-                            continue
-                        if isinstance(s, ast.Delete):
-                            for t in s.targets:
-                                if isinstance(t, ast.Name):
-                                    direct_dels.add(t.id)
-                        for ch in ast.iter_child_nodes(s):
-                            if not isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-                                collect_dels([ch])
-
-                collect_dels(node.body)
-                if not direct_dels:
-                    continue
-                for sub in ast.walk(node):
-                    if sub is node:
-                        continue
-                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                        params = {
-                            a.arg
-                            for a in sub.args.posonlyargs + sub.args.args + sub.args.kwonlyargs
-                        }
-                        if sub.args.vararg:
-                            params.add(sub.args.vararg.arg)
-                        if sub.args.kwarg:
-                            params.add(sub.args.kwarg.arg)
-                        for inner in ast.walk(sub):
-                            if isinstance(inner, ast.Name) and isinstance(inner.ctx, ast.Load):
-                                if inner.id not in params:
-                                    child_loads.add(inner.id)
-                bad = sorted(direct_dels & child_loads)
-                if bad:
-                    deleted_free.append((node.name, bad))
+            deleted_free = self._find_deleted_closure_vars(src, str(path))
             self.assertEqual(deleted_free, [], f"{rel} deletes closure-captured vars: {deleted_free}")
+
+    def test_deleted_closure_guard_handles_genexpr_shadowing_and_depth(self):
+        # Generator expression capture must be flagged.
+        genexpr_bad = (
+            "def f():\n"
+            "    x = 1\n"
+            "    g = (x for _ in range(2))\n"
+            "    del x\n"
+            "    return list(g)\n"
+        )
+        self.assertEqual(self._find_deleted_closure_vars(genexpr_bad), [("f", ["x"])])
+
+        # Tuple del target capturing variable in deeper nested function and class method.
+        tuple_and_deep = (
+            "def f():\n"
+            "    a = 1\n"
+            "    b = 2\n"
+            "    def g():\n"
+            "        def h():\n"
+            "            return a\n"
+            "        return h\n"
+            "    class C:\n"
+            "        def m(self):\n"
+            "            return b\n"
+            "    del (a, b)\n"
+            "    return g, C\n"
+        )
+        self.assertEqual(self._find_deleted_closure_vars(tuple_and_deep), [("f", ["a", "b"])])
+
+        # Nested local shadowing must NOT false-positive.
+        shadow_local = (
+            "def f():\n"
+            "    x = 1\n"
+            "    del x\n"
+            "    def g():\n"
+            "        x = 2\n"
+            "        return x\n"
+            "    return g\n"
+        )
+        self.assertEqual(self._find_deleted_closure_vars(shadow_local), [])
+
+        # Intermediate shadowing shields the outer deleted variable.
+        intermediate_shadow = (
+            "def f():\n"
+            "    x = 1\n"
+            "    del x\n"
+            "    def g():\n"
+            "        x = 2\n"
+            "        def h():\n"
+            "            return x\n"
+            "        return h\n"
+            "    return g\n"
+        )
+        self.assertEqual(self._find_deleted_closure_vars(intermediate_shadow), [])
 
     def test_perf_bench_pytorch_returns_expected_keys(self):
         mod, torch = self.perf_tool()
+        torch.float16 = "fp16"
+        torch.float32 = "fp32"
         fake_event = mock.MagicMock()
-        fake_event.elapsed_time.return_value = 10.0
+        fake_event.elapsed_time.side_effect = [500.0, 300.0, 400.0, 60.0, 200.0]
         torch.cuda.Event.return_value = fake_event
         fake_graph = mock.MagicMock()
         torch.cuda.CUDAGraph.return_value = fake_graph
@@ -403,7 +481,10 @@ class TestLlamaAndPerfBench(unittest.TestCase):
         torch.full.return_value = fake_tensor
         torch.empty_like.return_value = fake_tensor
         torch.nn.TransformerEncoderLayer.return_value.return_value = fake_tensor
-        with mock.patch.dict(sys.modules, {"torch": torch}):
+        with (
+            mock.patch.dict(sys.modules, {"torch": torch}),
+            mock.patch.object(mod, "cuda_event_bench", wraps=mod.cuda_event_bench) as spy,
+        ):
             res = mod.bench_pytorch()
         self.assertEqual(
             set(res.keys()),
@@ -416,6 +497,27 @@ class TestLlamaAndPerfBench(unittest.TestCase):
                 "membound_ln_gelu_ms",
                 "transformer_fwdbwd_ms",
             },
+        )
+        self.assertEqual(res["stream_triad_gbps"], 80.53)
+        self.assertEqual(res["fp16_gemm_tflops"], 109.95)
+        self.assertEqual(res["fp32_gemm_tflops"], 54.98)
+        self.assertEqual(res["membound_ln_gelu_ms"], 2.0)
+        self.assertEqual(res["transformer_fwdbwd_ms"], 10.0)
+        self.assertEqual(
+            [(c.kwargs["warmup"], c.kwargs["iters"]) for c in spy.call_args_list],
+            [(10, 50), (10, 30), (5, 20), (10, 30), (5, 20)],
+        )
+        randn_shapes_dtypes = [
+            (c.args[0], c.kwargs.get("dtype")) for c in torch.randn.call_args_list
+        ]
+        self.assertEqual(
+            randn_shapes_dtypes[:4],
+            [
+                ((8192, 8192), "fp16"),
+                ((8192, 8192), "fp16"),
+                ((8192, 8192), "fp32"),
+                ((8192, 8192), "fp32"),
+            ],
         )
         torch.manual_seed.assert_called_once_with(42)
         torch.cuda.empty_cache.assert_called_once_with()
