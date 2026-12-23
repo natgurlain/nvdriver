@@ -136,20 +136,26 @@ class DebianPackagingTests(unittest.TestCase):
                 targets[current_target].append(line.strip())
 
         self.assertIn("override_dh_auto_clean", targets)
+        rm_operands: set[str] = set()
         for recipe in targets["override_dh_auto_clean"]:
-            self.assertNotIn("make", recipe.split())
+            tokens = recipe.split()
+            self.assertNotIn("make", tokens)
             self.assertNotIn("$(MAKE)", recipe)
             self.assertNotIn("dh_auto_clean", recipe)
-        self.assertTrue(
-            any("debian/nvdriver-dkms.dkms" in recipe for recipe in targets["override_dh_auto_clean"]),
-            "override_dh_auto_clean must remove generated debian/nvdriver-dkms.dkms",
-        )
+            if tokens and tokens[0] == "rm":
+                rm_operands.update(tok for tok in tokens[1:] if not tok.startswith("-"))
+        self.assertIn("debian/nvdriver-dkms.dkms", rm_operands)
+        self.assertIn("debian/nvdriver-dkms.dkms.tmp", rm_operands)
         self.assertIn("override_dh_dkms", targets)
-        self.assertTrue(
-            any("dkms.conf" in recipe and "debian/nvdriver-dkms.dkms" in recipe for recipe in targets["override_dh_dkms"]),
-            "override_dh_dkms must generate debian/nvdriver-dkms.dkms from root dkms.conf",
+        dkms_recipes = targets["override_dh_dkms"]
+        gen_idx = next(
+            (i for i, r in enumerate(dkms_recipes) if "dkms.conf" in r and "debian/nvdriver-dkms.dkms" in r),
+            None,
         )
-        self.assertIn("dh_dkms -V $(DEB_VERSION_UPSTREAM)", targets["override_dh_dkms"])
+        self.assertIsNotNone(gen_idx, "override_dh_dkms must generate debian/nvdriver-dkms.dkms from root dkms.conf")
+        dh_dkms_idx = dkms_recipes.index("dh_dkms -V $(DEB_VERSION_UPSTREAM)")
+        assert gen_idx is not None
+        self.assertLess(gen_idx, dh_dkms_idx, "dkms.conf generation must precede dh_dkms")
 
         install_recipes = targets["override_dh_auto_install"]
         cp_sources: set[str] = set()

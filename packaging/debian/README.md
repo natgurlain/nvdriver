@@ -76,3 +76,8 @@ rm -rf "$BUILD_DIR"
 ```sh
 sudo apt remove nvdriver-dkms
 ```
+
+If you opted into standalone autoloading or added a stock `nvidia` blacklist
+(under `/etc/modules-load.d/` or `/etc/modprobe.d/`), remove those
+operator-created files and rebuild the initramfs (`sudo update-initramfs -u`)
+before relying on stock NVIDIA at boot.
