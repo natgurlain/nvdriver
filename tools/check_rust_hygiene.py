@@ -19,6 +19,7 @@ Checks production code under `src/nvidia/src/` and `src/nvidia/kernel/`
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
@@ -557,12 +558,18 @@ def _comment_has_safety(body: str, kind: str) -> bool:
 
 def _has_allow_comment(
     src: str,
+    masked_lines: list[str],
     comments_by_end: dict[int, list[tuple[int, int, str]]],
     lineno: int,
 ) -> bool:
-    for target_ln in (lineno, lineno - 1):
-        for s, e, kind in comments_by_end.get(target_ln, ()):
-            if _comment_has_allow(src[s:e], kind):
+    for s, e, kind in comments_by_end.get(lineno, ()):
+        if _comment_has_allow(src[s:e], kind):
+            return True
+    prev_ln = lineno - 1
+    if prev_ln >= 1 and not masked_lines[prev_ln - 1].strip():
+        for s, e, kind in comments_by_end.get(prev_ln, ()):
+            start_ln = _line_of(src, s)
+            if not masked_lines[start_ln - 1].strip() and _comment_has_allow(src[s:e], kind):
                 return True
     return False
 
@@ -647,7 +654,7 @@ def _strip_leading_attrs_backward(masked: str, end_offset: int) -> int | None:
     return pos
 
 
-def _has_safety_comment(
+def _inspect_safety_comment(
     src: str,
     masked: str,
     raw_lines: list[str],
@@ -656,10 +663,13 @@ def _has_safety_comment(
     comment_lines: set[int],
     unsafe_offset: int,
     unsafe_line: int,
-) -> bool:
+) -> tuple[bool, int]:
+    """Return `(has_safety_comment, header_start_line)` for an `unsafe {` block."""
     prefix_end = _strip_leading_attrs_backward(masked, unsafe_offset)
     if prefix_end is None:
-        return False
+        return False, unsafe_line
+
+    header_start_line = _line_of(masked, prefix_end)
 
     # Check real block comment spans on the same line immediately before `unsafe`
     # (allowing whitespace/comments and balanced `#[...]` attributes between them).
@@ -670,7 +680,7 @@ def _has_safety_comment(
             and prefix_end <= e
             and _comment_has_safety(src[s:e], kind)
         ):
-            return True
+            return True, header_start_line
 
     # Consult preceding lines for single-statement initializers such as
     # `let scratch = unsafe { ... };`, rejecting earlier statements or prior
@@ -678,11 +688,11 @@ def _has_safety_comment(
     prefix_line_start = masked.rfind("\n", 0, prefix_end) + 1
     line_prefix = masked[prefix_line_start:prefix_end]
     if ";" in line_prefix or "}" in line_prefix or _UNSAFE_KW_RE.search(line_prefix):
-        return False
+        return False, header_start_line
 
     # Walk contiguous comment-only / attribute lines immediately above `prefix_end`.
     attr_depth = 0
-    ln = _line_of(masked, prefix_end) - 1
+    ln = header_start_line - 1
     while ln >= 1:
         raw_text = raw_lines[ln - 1].strip()
         code_text = masked_lines[ln - 1].strip()
@@ -692,12 +702,14 @@ def _has_safety_comment(
             # Never skip past or trust a comment on a line that also contains code.
             if code_text:
                 break
+            header_start_line = ln
             for s, e, kind in comments_by_end.get(ln, ()):
                 if _comment_has_safety(src[s:e], kind):
-                    return True
+                    return True, header_start_line
             ln -= 1
             continue
         if raw_text.startswith("#[") and raw_text.endswith("]") and attr_depth == 0:
+            header_start_line = ln
             ln -= 1
             continue
         # Handle multi-line attributes ending on this line.
@@ -706,10 +718,11 @@ def _has_safety_comment(
             if attr_depth >= 0 and (raw_text.startswith("#[") or attr_depth > 0):
                 if raw_text.startswith("#["):
                     attr_depth = 0
+                header_start_line = ln
                 ln -= 1
                 continue
         break
-    return False
+    return False, header_start_line
 
 
 def scan_source(
@@ -745,9 +758,9 @@ def scan_source(
                     range(start_ln, end_ln + 1)
                 ):
                     continue
-                if _has_allow_comment(src, comments_by_end, start_ln) or (
+                if _has_allow_comment(src, masked_lines, comments_by_end, start_ln) or (
                     end_ln != start_ln
-                    and _has_allow_comment(src, comments_by_end, end_ln)
+                    and _has_allow_comment(src, masked_lines, comments_by_end, end_ln)
                 ):
                     continue
                 seen_banned.add((start_ln, check_name))
@@ -770,7 +783,7 @@ def scan_source(
             else:
                 flagged = [ln for ln in extern_c_lines if ln in only_lines]
             for lineno in flagged:
-                if not _has_allow_comment(src, comments_by_end, lineno):
+                if not _has_allow_comment(src, masked_lines, comments_by_end, lineno):
                     findings.append(
                         Finding(
                             path=path,
@@ -793,11 +806,7 @@ def scan_source(
                 prod,
                 close_brace if close_brace < len(prod) else max(open_brace, len(prod) - 1),
             )
-            if only_lines is not None and only_lines.isdisjoint(
-                range(lineno, end_ln + 1)
-            ):
-                continue
-            if not _has_safety_comment(
+            has_safety, header_start_line = _inspect_safety_comment(
                 src,
                 masked,
                 raw_lines,
@@ -806,16 +815,22 @@ def scan_source(
                 comment_lines,
                 match.start(),
                 lineno,
+            )
+            if has_safety:
+                continue
+            if only_lines is not None and only_lines.isdisjoint(
+                range(header_start_line, end_ln + 1)
             ):
-                findings.append(
-                    Finding(
-                        path=path,
-                        line=lineno,
-                        rule="safety",
-                        check="missing_safety_comment",
-                        message="`unsafe {` block is missing a non-empty `// SAFETY:` comment above it",
-                    )
+                continue
+            findings.append(
+                Finding(
+                    path=path,
+                    line=lineno,
+                    rule="safety",
+                    check="missing_safety_comment",
+                    message="`unsafe {` block is missing a non-empty `// SAFETY:` comment above it",
                 )
+            )
 
     findings.sort(key=lambda f: (f.path, f.line, f.rule, f.check))
     return findings
@@ -867,7 +882,7 @@ def _unquote_git_path(raw: str) -> str:
 
 
 def parse_git_diff_added_lines(diff_text: str) -> dict[str, set[int]]:
-    """Map each modified/added file path to its 1-indexed added line numbers."""
+    """Map each modified/added file path to 1-indexed added or deletion-anchor line numbers."""
     added: dict[str, set[int]] = {}
     current_path: str | None = None
     for line in diff_text.splitlines():
@@ -881,6 +896,10 @@ def parse_git_diff_added_lines(diff_text: str) -> dict[str, set[int]]:
             count = int(hunk.group(2)) if hunk.group(2) is not None else 1
             if count > 0:
                 added.setdefault(current_path, set()).update(range(start, start + count))
+            else:
+                # Deletion-only hunk: anchor to the line immediately following the deletion
+                # so removing the only `// SAFETY:` or allow comment still checks what remains.
+                added.setdefault(current_path, set()).add(start + 1)
     return added
 
 
@@ -1086,6 +1105,25 @@ def _collect_paths(repo_root: Path, explicit: list[str]) -> list[str]:
     return result
 
 
+def _scan_diff_files(
+    diff_map: dict[str, set[int]],
+    explicit_set: set[str] | None,
+    rule: str,
+    read_source: Callable[[str], str | None],
+) -> list[Finding]:
+    findings: list[Finding] = []
+    for rel, added_lines in sorted(diff_map.items()):
+        if not is_production_rust_path(rel):
+            continue
+        if explicit_set is not None and rel not in explicit_set:
+            continue
+        src = read_source(rel)
+        if src is None:
+            continue
+        findings.extend(scan_source(rel, src, rule=rule, only_lines=added_lines))
+    return findings
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -1109,6 +1147,12 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     try:
+        def _read_worktree(rel: str) -> str | None:
+            file_path = repo_root / rel
+            if not file_path.is_file():
+                return None
+            return file_path.read_text(encoding="utf-8")
+
         all_findings: list[Finding] = []
         if args.staged:
             diff_map = _git_diff_lines(repo_root, True, None)
@@ -1117,38 +1161,28 @@ def main(argv: list[str] | None = None) -> int:
                 if args.paths
                 else None
             )
-            for rel, added_lines in sorted(diff_map.items()):
-                if not is_production_rust_path(rel):
-                    continue
-                if explicit_set is not None and rel not in explicit_set:
-                    continue
-                src = _git_read_staged(repo_root, rel)
-                all_findings.extend(
-                    scan_source(rel, src, rule=args.rule, only_lines=added_lines)
-                )
+            all_findings = _scan_diff_files(
+                diff_map,
+                explicit_set,
+                args.rule,
+                lambda rel: _git_read_staged(repo_root, rel),
+            )
         elif args.diff_base is not None:
             diff_map = _git_diff_lines(repo_root, False, args.diff_base)
             explicit_set = set(_collect_paths(repo_root, args.paths)) if args.paths else None
-            for rel, added_lines in sorted(diff_map.items()):
-                if not is_production_rust_path(rel):
-                    continue
-                if explicit_set is not None and rel not in explicit_set:
-                    continue
-                file_path = repo_root / rel
-                if not file_path.is_file():
-                    continue
-                src = file_path.read_text(encoding="utf-8")
-                all_findings.extend(
-                    scan_source(rel, src, rule=args.rule, only_lines=added_lines)
-                )
+            all_findings = _scan_diff_files(
+                diff_map,
+                explicit_set,
+                args.rule,
+                _read_worktree,
+            )
         else:
             for rel in _collect_paths(repo_root, args.paths):
                 if not is_production_rust_path(rel):
                     continue
-                file_path = repo_root / rel
-                if not file_path.is_file():
+                src = _read_worktree(rel)
+                if src is None:
                     continue
-                src = file_path.read_text(encoding="utf-8")
                 all_findings.extend(scan_source(rel, src, rule=args.rule))
     except (OSError, UnicodeError, RuntimeError, ValueError) as exc:
         _write_line(sys.stderr, f"check_rust_hygiene: {exc}")
