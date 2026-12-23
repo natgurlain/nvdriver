@@ -297,6 +297,126 @@ class RustHygieneTests(unittest.TestCase):
             ],
         )
 
+    def test_same_line_safety_prefix_and_form_feed_alignment(self):
+        src = (
+            "pub fn f(p: *const u32, q: *const u32) -> u32 {\n"
+            "    // SAFETY: p is valid\n"
+            "    let x = unsafe { *p }; unsafe { *q }\n"
+            "}\n"
+            "pub fn g(p: *const u32, q: *const u32) -> u32 {\n"
+            "    let x = /* SAFETY: p */ unsafe { *p }; unsafe { *q }\n"
+            "}\n"
+            "pub fn h(p: *const u32) -> u32 {\n"
+            "    // SAFETY: p is valid\n"
+            "    #[allow(unused)] unsafe { *p }\n"
+            "}\n"
+            "pub fn m(p: *const u32) -> u32 {\n"
+            "    // SAFETY: p is valid and aligned.\n"
+            "    #[cfg_attr(\n"
+            '        feature = "strict",\n'
+            "        allow(clippy::undocumented_unsafe_blocks)\n"
+            "    )] unsafe { *p }\n"
+            "}\n"
+            "pub fn inline_attr(p: *const u32) -> u32 {\n"
+            "    /* SAFETY: p is valid */ #[allow(unused)] unsafe { *p }\n"
+            "}\n"
+            "pub fn ff(p: *const u32) -> u32 {\n"
+            "    let _ = 1;\flet _ = 2;\n"
+            "    // SAFETY: valid\n"
+            "    unsafe { *p }\n"
+            "}\n"
+        )
+        findings = hygiene.scan_source("src/nvidia/src/a.rs", src, rule="safety")
+        self.assertEqual(
+            [(f.line, f.check) for f in findings],
+            [
+                (3, "missing_safety_comment"),
+                (3, "missing_safety_comment"),
+                (6, "missing_safety_comment"),
+            ],
+        )
+
+    def test_parenthesized_str_eq_and_guarded_str_match(self):
+        src = (
+            "pub fn f(s: &str, enabled: bool, n: u32) {\n"
+            '    let _ = s == ("foo");\n'
+            '    let _ = ("foo") == s;\n'
+            '    let _ = s != (r#"foo"#);\n'
+            '    let _ = if ("foo") == s { 1 } else { 0 };\n'
+            '    let _ = foo("bar") == 1;\n'
+            '    let _ = foo(("bar")) == 1;\n'
+            '    let _ = foo(1, ("bar")) == 1;\n'
+            '    let _ = foo ("bar") == 1;\n'
+            '    let _ = foo/*c*/("bar") == 1;\n'
+            "    match s {\n"
+            '        "foo" if enabled => {},\n'
+            '        "bar" if check(1, 2) => {},\n'
+            "        _ => {},\n"
+            "    }\n"
+            "    match n {\n"
+            '        n if label_ok("foo") => { let _ = n; }\n'
+            "        _ => {},\n"
+            "    }\n"
+            "}\n"
+        )
+        findings = hygiene.scan_source("src/nvidia/src/a.rs", src, rule="banned")
+        self.assertEqual(
+            [(f.line, f.check) for f in findings],
+            [
+                (2, "str_eq"),
+                (3, "str_eq"),
+                (4, "str_eq"),
+                (5, "str_eq"),
+                (12, "str_match"),
+                (13, "str_match"),
+            ],
+        )
+
+    def test_unsafe_multiline_body_edit_flagged(self):
+        src = (
+            "pub fn f(p: *const u32, q: *const u32) -> u32 {\n"
+            "    unsafe {\n"
+            "        let a = *p;\n"
+            "        a + *q\n"
+            "    }\n"
+            "}\n"
+        )
+        # Body-only edit inside undocumented multiline unsafe block flags line 2.
+        findings = hygiene.scan_source("src/nvidia/src/a.rs", src, rule="safety", only_lines={4})
+        self.assertEqual([(f.line, f.check) for f in findings], [(2, "missing_safety_comment")])
+        # Edit outside the block does not flag it.
+        self.assertEqual(
+            hygiene.scan_source("src/nvidia/src/a.rs", src, rule="safety", only_lines={1}),
+            [],
+        )
+        # Documented multiline unsafe block stays clean on body-only edits.
+        doc = "    // SAFETY: p and q are valid.\n"
+        self.assertEqual(
+            hygiene.scan_source("src/nvidia/src/a.rs", src.replace("    unsafe {", doc + "    unsafe {"), rule="safety", only_lines={5}),
+            [],
+        )
+        # Verify end-to-end with --staged.
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            target = repo / "src/nvidia/src/sample.rs"
+            target.parent.mkdir(parents=True)
+            target.write_text(src, encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
+            target.write_text(src.replace("a + *q", "a + *q + 1"), encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = hygiene.main(["--repo-root", str(repo), "--staged", "--json"])
+            self.assertEqual(rc, 1)
+            self.assertEqual(
+                [(item["line"], item["check"]) for item in json.loads(buf.getvalue())],
+                [(2, "missing_safety_comment")],
+            )
+
     def test_git_staged_and_diff_base_modes(self):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)

@@ -42,12 +42,12 @@ BANNED_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("ends_with", re.compile(r"\bends_with\b"), "use le::idx::eq on suffix slice"),
     (
         "str_eq",
-        re.compile(r'(?:==|!=)\s*(?:[bc]?r#*"|[bc]?"|")|(?:"#*)\s*(?:==|!=)'),
+        re.compile(r'(?:==|!=)\s*(?:\(\s*)*(?:[bc]?r#*"|[bc]?")|(?:"#*)\s*(?:==|!=)'),
         "use le::idx::eq instead of string/slice equality",
     ),
     (
         "str_match",
-        re.compile(r'"#*\s*=>'),
+        re.compile(r'"#*\s*(?:\bif\b[^;{}]*?)?=>'),
         "use an if chain over le::idx::eq instead of string match arms",
     ),
 )
@@ -95,6 +95,51 @@ def _raw_string_hashes(src: str, idx: int) -> int | None:
     if j < n and src[j] == '"':
         return j - (idx + 1)
     return None
+
+
+def _scan_escaped_string(src: str, out: list[str], quote_idx: int) -> int:
+    """Mask an escaped string starting at `"` and return index past closing quote."""
+    n = len(src)
+    out[quote_idx] = '"'
+    i = quote_idx + 1
+    while i < n:
+        c = src[i]
+        if c == "\\":
+            if i + 1 < n and src[i + 1] == "\n":
+                out[i + 1] = "\n"
+            i += 2
+            continue
+        if c == "\n":
+            out[i] = "\n"
+            i += 1
+            continue
+        if c == '"':
+            out[i] = '"'
+            return i + 1
+        i += 1
+    return i
+
+
+def _scan_raw_string(src: str, out: list[str], r_idx: int, hashes: int) -> int:
+    """Mask a raw string starting at `r` and return index past closing delimiter."""
+    n = len(src)
+    out[r_idx] = "r"
+    for k in range(hashes):
+        out[r_idx + 1 + k] = "#"
+    qpos = r_idx + 1 + hashes
+    out[qpos] = '"'
+    i = qpos + 1
+    closing = '"' + ("#" * hashes)
+    while i < n:
+        if src.startswith(closing, i):
+            out[i] = '"'
+            for k in range(hashes):
+                out[i + 1 + k] = "#"
+            return i + len(closing)
+        if src[i] == "\n":
+            out[i] = "\n"
+        i += 1
+    return i
 
 
 def mask_comments_and_strings(src: str) -> tuple[str, list[tuple[int, int, str]]]:
@@ -145,24 +190,7 @@ def mask_comments_and_strings(src: str) -> tuple[str, list[tuple[int, int, str]]
         if not prev_is_ident and ch in ("b", "c") and i + 1 < n:
             if src[i + 1] == '"':
                 out[i] = ch
-                out[i + 1] = '"'
-                i += 2
-                while i < n:
-                    c = src[i]
-                    if c == "\\":
-                        if i + 1 < n and src[i + 1] == "\n":
-                            out[i + 1] = "\n"
-                        i += 2
-                        continue
-                    if c == "\n":
-                        out[i] = "\n"
-                        i += 1
-                        continue
-                    if c == '"':
-                        out[i] = '"'
-                        i += 1
-                        break
-                    i += 1
+                i = _scan_escaped_string(src, out, i + 1)
                 continue
             if ch == "b" and src[i + 1] == "'":
                 out[i] = "b"
@@ -175,68 +203,19 @@ def mask_comments_and_strings(src: str) -> tuple[str, list[tuple[int, int, str]]
             hashes = _raw_string_hashes(src, i + 1)
             if hashes is not None:
                 out[i] = ch
-                out[i + 1] = "r"
-                for k in range(hashes):
-                    out[i + 2 + k] = "#"
-                qpos = i + 2 + hashes
-                out[qpos] = '"'
-                i = qpos + 1
-                closing = '"' + ("#" * hashes)
-                while i < n:
-                    if src.startswith(closing, i):
-                        out[i] = '"'
-                        for k in range(hashes):
-                            out[i + 1 + k] = "#"
-                        i += len(closing)
-                        break
-                    if src[i] == "\n":
-                        out[i] = "\n"
-                    i += 1
+                i = _scan_raw_string(src, out, i + 1, hashes)
                 continue
 
         # Raw string literal r"..." / r#"..."#
         if not prev_is_ident and ch == "r":
             hashes = _raw_string_hashes(src, i)
             if hashes is not None:
-                out[i] = "r"
-                for k in range(hashes):
-                    out[i + 1 + k] = "#"
-                qpos = i + 1 + hashes
-                out[qpos] = '"'
-                i = qpos + 1
-                closing = '"' + ("#" * hashes)
-                while i < n:
-                    if src.startswith(closing, i):
-                        out[i] = '"'
-                        for k in range(hashes):
-                            out[i + 1 + k] = "#"
-                        i += len(closing)
-                        break
-                    if src[i] == "\n":
-                        out[i] = "\n"
-                    i += 1
+                i = _scan_raw_string(src, out, i, hashes)
                 continue
 
         # Normal string literal "..."
         if ch == '"':
-            out[i] = '"'
-            i += 1
-            while i < n:
-                c = src[i]
-                if c == "\\":
-                    if i + 1 < n and src[i + 1] == "\n":
-                        out[i + 1] = "\n"
-                    i += 2
-                    continue
-                if c == "\n":
-                    out[i] = "\n"
-                    i += 1
-                    continue
-                if c == '"':
-                    out[i] = '"'
-                    i += 1
-                    break
-                i += 1
+            i = _scan_escaped_string(src, out, i)
             continue
 
         # Char literal vs lifetime
@@ -588,6 +567,77 @@ def _has_allow_comment(
     return False
 
 
+_PAREN_EQ_KEYWORDS = frozenset({"if", "while", "match", "return", "else", "let", "in", "for"})
+_STR_LITERAL_ONLY_RE = re.compile(r'^(?:[bc]?r#*"[ \n]*"#*|[bc]?"[ \n]*")$')
+_PAREN_CLOSE_EQ_RE = re.compile(r"\)\s*(?:==|!=)")
+
+
+def _iter_paren_str_eq_spans(prod: str) -> list[tuple[int, int]]:
+    """Return `(start, end)` spans for left-hand parenthesized string literals before `==`/`!=`."""
+    spans: list[tuple[int, int]] = []
+    for m in _PAREN_CLOSE_EQ_RE.finditer(prod):
+        close_idx = m.start()
+        depth = 1
+        j = close_idx - 1
+        while j >= 0 and depth > 0:
+            if prod[j] == ")":
+                depth += 1
+            elif prod[j] == "(":
+                depth -= 1
+            j -= 1
+        if depth != 0:
+            continue
+        open_idx = j + 1
+        inner = prod[open_idx + 1 : close_idx].strip()
+        # Unwrap nested balanced parens around the literal.
+        while inner.startswith("(") and inner.endswith(")"):
+            if _find_matching_delim(inner, 0, "(", ")") != len(inner) - 1:
+                break
+            inner = inner[1:-1].strip()
+        if not _STR_LITERAL_ONLY_RE.match(inner):
+            continue
+        # Reject function/method calls like `foo ("bar") == 1` while allowing keywords (`if ("foo") == s`).
+        k = open_idx - 1
+        while k >= 0 and prod[k].isspace():
+            k -= 1
+        if k >= 0 and (prod[k].isalnum() or prod[k] in "_:"):
+            word_end = k + 1
+            while k >= 0 and (prod[k].isalnum() or prod[k] == "_"):
+                k -= 1
+            if prod[k + 1 : word_end] not in _PAREN_EQ_KEYWORDS:
+                continue
+        spans.append((open_idx, m.end()))
+    return spans
+
+
+def _strip_leading_attrs_backward(masked: str, end_offset: int) -> int | None:
+    """Walk backward from `end_offset` over horizontal whitespace and `#[...]` attributes."""
+    pos = end_offset
+    while pos > 0:
+        while pos > 0 and masked[pos - 1].isspace() and masked[pos - 1] != "\n":
+            pos -= 1
+        if pos > 0 and masked[pos - 1] == "]":
+            depth = 1
+            j = pos - 2
+            while j >= 0 and depth > 0:
+                if masked[j] == "]":
+                    depth += 1
+                elif masked[j] == "[":
+                    depth -= 1
+                j -= 1
+            if depth != 0:
+                return None
+            k = j
+            while k >= 0 and masked[k].isspace():
+                k -= 1
+            if k >= 0 and masked[k] == "#":
+                pos = k
+                continue
+            return pos
+        break
+    return pos
+
+
 def _has_safety_comment(
     src: str,
     masked: str,
@@ -598,20 +648,30 @@ def _has_safety_comment(
     unsafe_offset: int,
     unsafe_line: int,
 ) -> bool:
+    prefix_end = _strip_leading_attrs_backward(masked, unsafe_offset)
+    if prefix_end is None:
+        return False
+
     # Check real block comment spans on the same line immediately before `unsafe`
-    # (no intervening code allowed between comment end and `unsafe`).
+    # (allowing whitespace/comments and balanced `#[...]` attributes between them).
     for s, e, kind in comments_by_end.get(unsafe_line, ()):
         if (
             kind == "block"
             and e <= unsafe_offset
-            and not masked[e:unsafe_offset].strip()
+            and prefix_end <= e
             and _comment_has_safety(src[s:e], kind)
         ):
             return True
 
-    # Walk contiguous comment-only / attribute lines immediately above `unsafe_line`.
+    # Only consult preceding lines when nothing except whitespace/comments
+    # and balanced `#[...]` attributes appears earlier on the opening line.
+    prefix_line_start = masked.rfind("\n", 0, prefix_end) + 1
+    if masked[prefix_line_start:prefix_end].strip():
+        return False
+
+    # Walk contiguous comment-only / attribute lines immediately above `prefix_end`.
     attr_depth = 0
-    ln = unsafe_line - 1
+    ln = _line_of(masked, prefix_end) - 1
     while ln >= 1:
         raw_text = raw_lines[ln - 1].strip()
         code_text = masked_lines[ln - 1].strip()
@@ -652,23 +712,22 @@ def scan_source(
     if rule not in ("all", "banned", "safety"):
         raise ValueError(f"unknown rule: {rule}")
 
-    raw_lines = src.splitlines()
+    raw_lines = src.split("\n")
     masked, comments = mask_comments_and_strings(src)
-    masked_lines = masked.splitlines()
+    masked_lines = masked.split("\n")
     comments_by_end, comment_lines = _index_comments(src, comments)
     prod = mask_cfg_test_items(masked)
-    prod_lines = prod.splitlines()
     findings: list[Finding] = []
-
-    def want_line(lineno: int) -> bool:
-        return only_lines is None or lineno in only_lines
 
     if rule in ("all", "banned"):
         seen_banned: set[tuple[int, str]] = set()
         for check_name, pattern, advice in BANNED_PATTERNS:
-            for match in pattern.finditer(prod):
-                start_ln = _line_of(prod, match.start())
-                end_ln = _line_of(prod, max(match.start(), match.end() - 1))
+            spans = [(m.start(), m.end()) for m in pattern.finditer(prod)]
+            if check_name == "str_eq":
+                spans.extend(_iter_paren_str_eq_spans(prod))
+            for span_start, span_end in spans:
+                start_ln = _line_of(prod, span_start)
+                end_ln = _line_of(prod, max(span_start, span_end - 1))
                 if (start_ln, check_name) in seen_banned:
                     continue
                 if only_lines is not None and only_lines.isdisjoint(
@@ -717,7 +776,15 @@ def scan_source(
     if rule in ("all", "safety"):
         for match in _UNSAFE_BLOCK_RE.finditer(prod):
             lineno = _line_of(prod, match.start())
-            if not want_line(lineno):
+            open_brace = match.end() - 1
+            close_brace = _find_matching_delim(prod, open_brace, "{", "}")
+            end_ln = _line_of(
+                prod,
+                close_brace if close_brace < len(prod) else max(open_brace, len(prod) - 1),
+            )
+            if only_lines is not None and only_lines.isdisjoint(
+                range(lineno, end_ln + 1)
+            ):
                 continue
             if not _has_safety_comment(
                 src,
