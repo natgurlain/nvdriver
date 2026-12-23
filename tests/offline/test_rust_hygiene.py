@@ -325,14 +325,23 @@ class RustHygieneTests(unittest.TestCase):
             "    // SAFETY: valid\n"
             "    unsafe { *p }\n"
             "}\n"
+            "pub fn init_only(p: *const u32) -> u32 {\n"
+            "    // SAFETY: p is valid\n"
+            "    let val = unsafe { *p };\n"
+            "    val\n"
+            "}\n"
+            "pub fn stale(p: *const u32) -> u32 {\n"
+            "    // SAFETY: stale\n"
+            "    foo(); unsafe { *p }\n"
+            "}\n"
         )
         findings = hygiene.scan_source("src/nvidia/src/a.rs", src, rule="safety")
         self.assertEqual(
             [(f.line, f.check) for f in findings],
             [
                 (3, "missing_safety_comment"),
-                (3, "missing_safety_comment"),
                 (6, "missing_safety_comment"),
+                (34, "missing_safety_comment"),
             ],
         )
 
@@ -343,11 +352,16 @@ class RustHygieneTests(unittest.TestCase):
             '    let _ = ("foo") == s;\n'
             '    let _ = s != (r#"foo"#);\n'
             '    let _ = if ("foo") == s { 1 } else { 0 };\n'
+            '    let _ = loop { break ("foo") == s; };\n'
+            '    let _ = match n { _ => ("foo") == s };\n'
             '    let _ = foo("bar") == 1;\n'
             '    let _ = foo(("bar")) == 1;\n'
             '    let _ = foo(1, ("bar")) == 1;\n'
             '    let _ = foo ("bar") == 1;\n'
             '    let _ = foo/*c*/("bar") == 1;\n'
+            '    let _ = size::<&str>("foo") == 3;\n'
+            '    let _ = (get_fn())("foo") == 1;\n'
+            '    let _ = arr[0]("foo") == 1;\n'
             "    match s {\n"
             '        "foo" if enabled => {},\n'
             '        "bar" if check(1, 2) => {},\n'
@@ -367,8 +381,10 @@ class RustHygieneTests(unittest.TestCase):
                 (3, "str_eq"),
                 (4, "str_eq"),
                 (5, "str_eq"),
-                (12, "str_match"),
-                (13, "str_match"),
+                (6, "str_eq"),
+                (7, "str_eq"),
+                (17, "str_match"),
+                (18, "str_match"),
             ],
         )
 

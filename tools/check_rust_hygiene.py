@@ -567,9 +567,10 @@ def _has_allow_comment(
     return False
 
 
-_PAREN_EQ_KEYWORDS = frozenset({"if", "while", "match", "return", "else", "let", "in", "for"})
+_PAREN_EQ_KEYWORDS = frozenset({"if", "while", "match", "return", "break", "else", "let", "in", "for"})
 _STR_LITERAL_ONLY_RE = re.compile(r'^(?:[bc]?r#*"[ \n]*"#*|[bc]?"[ \n]*")$')
 _PAREN_CLOSE_EQ_RE = re.compile(r"\)\s*(?:==|!=)")
+_UNSAFE_KW_RE = re.compile(r"\bunsafe\b")
 
 
 def _iter_paren_str_eq_spans(prod: str) -> list[tuple[int, int]]:
@@ -596,10 +597,18 @@ def _iter_paren_str_eq_spans(prod: str) -> list[tuple[int, int]]:
             inner = inner[1:-1].strip()
         if not _STR_LITERAL_ONLY_RE.match(inner):
             continue
-        # Reject function/method calls like `foo ("bar") == 1` while allowing keywords (`if ("foo") == s`).
+        # Reject function/method calls like `foo ("bar") == 1`, generic calls
+        # like `size::<&str>("foo") == 3`, parenthesized callees like
+        # `(get_fn())("foo") == 1`, and indexed callees like `arr[0]("foo") == 1`,
+        # while allowing keywords (`if ("foo") == s`) and match arms (`_ => ("foo") == s`).
         k = open_idx - 1
         while k >= 0 and prod[k].isspace():
             k -= 1
+        if k >= 0 and (
+            prod[k] in ")]"
+            or (prod[k] == ">" and not (k > 0 and prod[k - 1] in "=-"))
+        ):
+            continue
         if k >= 0 and (prod[k].isalnum() or prod[k] in "_:"):
             word_end = k + 1
             while k >= 0 and (prod[k].isalnum() or prod[k] == "_"):
@@ -663,10 +672,12 @@ def _has_safety_comment(
         ):
             return True
 
-    # Only consult preceding lines when nothing except whitespace/comments
-    # and balanced `#[...]` attributes appears earlier on the opening line.
+    # Consult preceding lines for single-statement initializers such as
+    # `let scratch = unsafe { ... };`, rejecting earlier statements or prior
+    # `unsafe` blocks on the same line (comments are already masked out).
     prefix_line_start = masked.rfind("\n", 0, prefix_end) + 1
-    if masked[prefix_line_start:prefix_end].strip():
+    line_prefix = masked[prefix_line_start:prefix_end]
+    if ";" in line_prefix or "}" in line_prefix or _UNSAFE_KW_RE.search(line_prefix):
         return False
 
     # Walk contiguous comment-only / attribute lines immediately above `prefix_end`.
