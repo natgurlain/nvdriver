@@ -2325,6 +2325,12 @@ class RustHygieneTests(unittest.TestCase):
                 )
 
     def test_diff_base_symlink_to_regular_conversion_and_unchanged_symlink(self):
+        def run_cli(repo: Path, args: list[str]) -> tuple[int, list[tuple[str, int, str]]]:
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = hygiene.main(["--repo-root", str(repo), "--json", *args])
+            return rc, [(item["path"], item["line"], item["check"]) for item in json.loads(buf.getvalue())]
+
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
@@ -2340,22 +2346,20 @@ class RustHygieneTests(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
+            regular_to_link = src_dir / "regular_to_link.rs"
+            regular_to_link.write_text("pub fn r() {}\n", encoding="utf-8")
             (src_dir / "kept_link.rs").symlink_to("legacy.rs")
+            retargeted_link = src_dir / "retargeted_link.rs"
+            retargeted_link.symlink_to("regular_to_link.rs")
             converted = src_dir / "converted.rs"
             converted.symlink_to("legacy.rs")
             subprocess.run(["git", "add", "."], cwd=repo, check=True)
             subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
 
-            # 1. Unchanged tracked symlink remains excluded.
-            buf = io.StringIO()
-            with mock.patch("sys.stdout", buf):
-                rc = hygiene.main(
-                    ["--repo-root", str(repo), "--diff-base", "HEAD", "--json", "src/nvidia/src/kept_link.rs"]
-                )
-            self.assertEqual(rc, 0)
-            self.assertEqual(json.loads(buf.getvalue()), [])
+            # 1. Unchanged tracked symlink resolving to tracked legacy.rs remains excluded.
+            self.assertEqual(run_cli(repo, ["--diff-base", "HEAD", "src/nvidia/src/kept_link.rs"]), (0, []))
 
-            # 2. Unstaged symlink -> regular file conversion gets a full scan.
+            # 2. Unstaged symlink -> regular conversion is flagged in --diff-base both with and without explicit paths.
             converted.unlink()
             converted.write_text(
                 "pub fn converted(p: *const u32) -> u32 {\n"
@@ -2363,37 +2367,55 @@ class RustHygieneTests(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
-            buf = io.StringIO()
-            with mock.patch("sys.stdout", buf):
-                rc = hygiene.main(
-                    ["--repo-root", str(repo), "--diff-base", "HEAD", "--json", "src/nvidia/src/converted.rs"]
-                )
-            self.assertEqual(rc, 1)
+            expected_converted = [("src/nvidia/src/converted.rs", 2, "missing_safety_comment")]
+            self.assertEqual(run_cli(repo, ["--diff-base", "HEAD"]), (1, expected_converted))
+            self.assertEqual(run_cli(repo, ["--diff-base", "HEAD", "src/nvidia/src/converted.rs"]), (1, expected_converted))
+
+            # 3. Regular -> symlink and modified symlink target stay excluded in --diff-base and --staged.
+            regular_to_link.unlink()
+            regular_to_link.symlink_to("legacy.rs")
+            retargeted_link.unlink()
+            retargeted_link.symlink_to("legacy.rs")
+            self.assertEqual(run_cli(repo, ["--diff-base", "HEAD"]), (1, expected_converted))
             self.assertEqual(
-                [(item["path"], item["line"], item["check"]) for item in json.loads(buf.getvalue())],
-                [("src/nvidia/src/converted.rs", 2, "missing_safety_comment")],
+                run_cli(repo, ["--diff-base", "HEAD", "src/nvidia/src/regular_to_link.rs", "src/nvidia/src/retargeted_link.rs"]),
+                (0, []),
             )
 
-            # 3. Staged conversion + unchanged symlink passed together flags only converted.rs.
-            subprocess.run(["git", "add", "src/nvidia/src/converted.rs"], cwd=repo, check=True)
-            buf = io.StringIO()
-            with mock.patch("sys.stdout", buf):
-                rc = hygiene.main(
-                    [
-                        "--repo-root",
-                        str(repo),
-                        "--diff-base",
-                        "HEAD",
-                        "--json",
-                        "src/nvidia/src/kept_link.rs",
-                        "src/nvidia/src/converted.rs",
-                    ]
-                )
-            self.assertEqual(rc, 1)
+            # 4. Staged conversion is flagged in --staged with and without explicit paths,
+            #    and reads from the index even after the worktree file becomes clean.
+            subprocess.run(["git", "add", "src/nvidia/src/converted.rs", "src/nvidia/src/regular_to_link.rs", "src/nvidia/src/retargeted_link.rs"], cwd=repo, check=True)
+            converted.write_text("pub fn clean() -> u32 { 0 }\n", encoding="utf-8")
+            self.assertEqual(run_cli(repo, ["--staged"]), (1, expected_converted))
             self.assertEqual(
-                [(item["path"], item["line"], item["check"]) for item in json.loads(buf.getvalue())],
-                [("src/nvidia/src/converted.rs", 2, "missing_safety_comment")],
+                run_cli(repo, ["--staged", "src/nvidia/src/kept_link.rs", "src/nvidia/src/converted.rs"]),
+                (1, expected_converted),
             )
+            self.assertEqual(
+                run_cli(repo, ["--staged", "src/nvidia/src/regular_to_link.rs", "src/nvidia/src/retargeted_link.rs"]),
+                (0, []),
+            )
+
+    def test_raw_identifier_r_unsafe_not_flagged(self):
+        safe_src = (
+            "struct r#unsafe { value: u32 }\n"
+            "fn f() { let _ = r#unsafe { value: 1 }; }\n"
+            "fn g(p: *const u8) -> u8 {\n"
+            "    // SAFETY: valid ptr\n"
+            "    let r#unsafe = unsafe { *p };\n"
+            "    r#unsafe\n"
+            "}\n"
+        )
+        self.assertEqual(hygiene.scan_source("src/nvidia/src/a.rs", safe_src, rule="safety"), [])
+
+        bad_src = (
+            "fn h(p: *const u8) -> u8 {\n"
+            "    let r#unsafe = unsafe { *p };\n"
+            "    r#unsafe\n"
+            "}\n"
+        )
+        findings = hygiene.scan_source("src/nvidia/src/a.rs", bad_src, rule="safety")
+        self.assertEqual([(f.line, f.check) for f in findings], [(2, "missing_safety_comment")])
 
 
 if __name__ == "__main__":

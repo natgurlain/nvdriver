@@ -60,8 +60,8 @@ _DIVERGENCE_CORE = r"stock\s+divergence\s+SD-\d+\b"
 _DIVERGENCE_RE = re.compile(rf"(?://|/\*)\s*{_DIVERGENCE_CORE}", re.IGNORECASE)
 _SAFETY_LINE_RE = re.compile(r"//\s*SAFETY:\s*\S+")
 _SAFETY_BLOCK_RE = re.compile(r"/\*\s*(?:\*\s*)?SAFETY:\s*(.*?)\*/", re.DOTALL)
-_UNSAFE_BLOCK_RE = re.compile(r"\bunsafe\s*\{")
-_UNSAFE_EXTERN_RE = re.compile(r'\bunsafe\s+extern\s+"[^"]*"\s*\{')
+_UNSAFE_BLOCK_RE = re.compile(r"(?<!r#)\bunsafe\s*\{")
+_UNSAFE_EXTERN_RE = re.compile(r'(?<!r#)\bunsafe\s+extern\s+"[^"]*"\s*\{')
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _GUARDED_STR_MATCH_START_RE = re.compile(r'"#*\s*\bif\b')
 
@@ -652,7 +652,7 @@ def _has_allow_comment(
 _PAREN_EQ_KEYWORDS = frozenset({"if", "while", "match", "return", "break", "else", "let", "in", "for"})
 _STR_LITERAL_ONLY_RE = re.compile(r'^(?:[bc]?r#*"[ \n]*"#*|[bc]?"[ \n]*")$')
 _PAREN_CLOSE_EQ_RE = re.compile(r"\)\s*(?:==|!=)")
-_UNSAFE_KW_RE = re.compile(r"\bunsafe\b")
+_UNSAFE_KW_RE = re.compile(r"(?<!r#)\bunsafe\b")
 
 
 def _iter_guarded_str_match_spans(prod: str) -> list[tuple[int, int]]:
@@ -1157,6 +1157,7 @@ def parse_git_diff_changes(diff_text: str) -> dict[str, DiffFileChange]:
     current_path: str | None = None
     pending_old_path: str | None = None
     in_copy = False
+    skip_entry = False
     old_rem = 0
     new_rem = 0
 
@@ -1181,6 +1182,24 @@ def parse_git_diff_changes(diff_text: str) -> dict[str, DiffFileChange]:
             current_path = None
             pending_old_path = None
             in_copy = False
+            skip_entry = False
+            continue
+        if (
+            line == "new file mode 120000"
+            or line == "new mode 120000"
+            or (line.startswith("index ") and line.endswith(" 120000"))
+        ):
+            if current_path is not None:
+                changes.pop(current_path, None)
+                current_path = None
+            pending_old_path = None
+            skip_entry = True
+            continue
+        if skip_entry:
+            hunk = _HUNK_RE.match(line)
+            if hunk:
+                old_rem = int(hunk.group(2)) if hunk.group(2) is not None else 1
+                new_rem = int(hunk.group(4)) if hunk.group(4) is not None else 1
             continue
         if line.startswith("copy from "):
             pending_old_path = None
@@ -1371,7 +1390,7 @@ def _git_diff_changes(
         "--no-textconv",
         "--text",
         "--unified=0",
-        "--diff-filter=AMCR",
+        "--diff-filter=AMCRT",
         "--no-color",
         "--src-prefix=a/",
         "--dst-prefix=b/",
@@ -1402,12 +1421,7 @@ def _git_read_revision(repo_root: Path, rev: str, rel: str) -> str:
         raise RuntimeError(f"git show {spec} is not valid UTF-8: {exc}") from exc
 
 
-def _git_staged_paths(repo_root: Path) -> set[str]:
-    stdout = _run_git(
-        repo_root,
-        ["ls-files", "-z", "--cached", "--", *DEFAULT_ROOTS],
-        context="git ls-files",
-    )
+def _decode_nul_paths(stdout: bytes) -> set[str]:
     return {
         entry.decode("utf-8", errors="surrogateescape")
         for entry in stdout.split(b"\x00")
@@ -1415,23 +1429,22 @@ def _git_staged_paths(repo_root: Path) -> set[str]:
     }
 
 
-def _git_tree_modes(repo_root: Path, rev: str) -> dict[str, str]:
+def _git_staged_paths(repo_root: Path) -> set[str]:
     stdout = _run_git(
         repo_root,
-        ["ls-tree", "-r", "-z", "--end-of-options", rev, "--", *DEFAULT_ROOTS],
+        ["ls-files", "-z", "--cached", "--", *DEFAULT_ROOTS],
+        context="git ls-files",
+    )
+    return _decode_nul_paths(stdout)
+
+
+def _git_tree_paths(repo_root: Path, rev: str) -> set[str]:
+    stdout = _run_git(
+        repo_root,
+        ["ls-tree", "-r", "-z", "--name-only", "--end-of-options", rev, "--", *DEFAULT_ROOTS],
         context=f"git ls-tree {rev}",
     )
-    modes: dict[str, str] = {}
-    for entry in stdout.split(b"\x00"):
-        if not entry:
-            continue
-        meta, sep, raw_path = entry.partition(b"\t")
-        if not sep:
-            continue
-        mode = meta.split(b" ", 1)[0].decode("ascii", errors="replace")
-        rel = raw_path.decode("utf-8", errors="surrogateescape")
-        modes[rel] = mode
-    return modes
+    return _decode_nul_paths(stdout)
 
 
 def _write_line(stream: TextIO, text: str) -> None:
@@ -1628,7 +1641,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         def _read_worktree(rel: str) -> str | None:
             file_path = repo_root / rel
-            if not file_path.is_file():
+            if file_path.is_symlink() or not file_path.is_file():
                 return None
             return file_path.read_text(encoding="utf-8")
 
@@ -1658,18 +1671,11 @@ def main(argv: list[str] | None = None) -> int:
                 lambda old_rel: _git_read_revision(repo_root, args.diff_base, old_rel),
             )
             if explicit_set:
-                base_modes = _git_tree_modes(repo_root, args.diff_base)
-                tracked = _git_staged_paths(repo_root) | set(base_modes)
+                tracked = _git_staged_paths(repo_root) | _git_tree_paths(
+                    repo_root, args.diff_base
+                )
                 for rel in sorted(explicit_set):
-                    if rel in diff_map or not is_production_rust_path(rel):
-                        continue
-                    file_path = repo_root / rel
-                    symlink_to_regular = (
-                        base_modes.get(rel) == "120000"
-                        and not file_path.is_symlink()
-                        and file_path.is_file()
-                    )
-                    if rel in tracked and not symlink_to_regular:
+                    if rel in diff_map or rel in tracked or not is_production_rust_path(rel):
                         continue
                     src = _read_worktree(rel)
                     if src is not None:
