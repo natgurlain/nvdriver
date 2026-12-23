@@ -55,9 +55,9 @@ BANNED_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
 
 _ALLOW_LINE_RE = re.compile(r"//\s*hygiene-allow:\s*\S+")
 _ALLOW_BLOCK_RE = re.compile(r"/\*\s*hygiene-allow:\s*(.*?)\*/", re.DOTALL)
+_ALLOW_HEADER_RE = re.compile(r"(?://|/\*)\s*hygiene-allow:\s*", re.IGNORECASE)
 _DIVERGENCE_CORE = r"stock\s+divergence\s+SD-\d+\b"
 _DIVERGENCE_RE = re.compile(rf"(?://|/\*)\s*{_DIVERGENCE_CORE}", re.IGNORECASE)
-_DIVERGENCE_TEXT_RE = re.compile(rf"\b{_DIVERGENCE_CORE}", re.IGNORECASE)
 _SAFETY_LINE_RE = re.compile(r"//\s*SAFETY:\s*\S+")
 _SAFETY_BLOCK_RE = re.compile(r"/\*\s*(?:\*\s*)?SAFETY:\s*(.*?)\*/", re.DOTALL)
 _UNSAFE_BLOCK_RE = re.compile(r"\bunsafe\s*\{")
@@ -956,6 +956,56 @@ def _expand_cfg_test_anchors(
     return expanded
 
 
+def _expand_modified_cfg_attrs(
+    masked: str,
+    added_lines: set[int],
+    deletion_anchors: set[int],
+) -> set[int]:
+    """Expand scope when a split multiline `#[cfg(...)]` or `#![cfg(...)]` is edited."""
+    expanded: set[int] = set()
+    n = len(masked)
+    i = 0
+    while i < n:
+        if masked[i] == "#" and i + 1 < n:
+            inner = False
+            p = i + 1
+            while p < n and masked[p] in " \t\r\n":
+                p += 1
+            if p < n and masked[p] == "!":
+                inner = True
+                p += 1
+                while p < n and masked[p] in " \t\r\n":
+                    p += 1
+            if p < n and masked[p] == "[":
+                end_attr = _find_matching_delim(masked, p, "[", "]")
+                if end_attr < n:
+                    a_start = _line_of(masked, i)
+                    a_end = _line_of(masked, end_attr)
+                    body = masked[p + 1 : end_attr].lstrip()
+                    if (
+                        a_start < a_end
+                        and body.startswith("cfg")
+                        and body[3:].lstrip().startswith("(")
+                    ):
+                        touched = any(a_start <= ln <= a_end for ln in added_lines) or any(
+                            a_start < d <= a_end for d in deletion_anchors
+                        )
+                        if touched:
+                            if inner:
+                                expanded.update(
+                                    _expand_cfg_test_anchors(masked, set(), {a_end})
+                                )
+                            else:
+                                end = _find_annotated_item_end(masked, end_attr + 1)
+                                expanded.update(
+                                    range(a_end, _line_of(masked, max(end_attr + 1, end - 1)) + 1)
+                                )
+                i = end_attr + 1 if end_attr < n else n
+                continue
+        i += 1
+    return expanded
+
+
 def scan_source(
     path: str,
     src: str,
@@ -984,16 +1034,25 @@ def scan_source(
             diff_change.cfg_test_inner_anchors,
             diff_change.cfg_test_inner_skips,
         )
+        cfg_lines |= _expand_modified_cfg_attrs(
+            masked, diff_change.added_lines, diff_change.deletion_anchors
+        )
         banned_lines: set[int] | None = diff_change.added_lines | diff_change.allow_anchors | cfg_lines
         safety_lines: set[int] | None = diff_change.added_lines | diff_change.safety_anchors | cfg_lines
-        # Deletions or marker edits inside surviving multiline comments (e.g.
-        # removing only the reason line, rewriting `/* hygiene-allow:` to `/* note:`,
-        # or editing the closing `*/` line) must still re-check the affected code.
+        # Deletions or marker edits inside surviving standalone multiline comments
+        # (e.g. removing only the reason line, rewriting `/* hygiene-allow:` to
+        # `/* note:`, or editing the closing `*/` line) must re-check affected code.
         if diff_change.deletion_anchors or diff_change.allow_anchors or diff_change.added_lines:
             for s, e, _kind in comments:
                 c_start = _line_of(src, s)
                 c_end = _line_of(src, e)
                 if c_start >= c_end:
+                    continue
+                is_standalone = (
+                    not masked_lines[c_start - 1].strip()
+                    and not masked_lines[c_end - 1].strip()
+                )
+                if not is_standalone:
                     continue
                 c_text = src[s:e]
                 has_deleted_allow = any(c_start < d <= c_end for d in diff_change.allow_anchors)
@@ -1002,7 +1061,7 @@ def scan_source(
                 if "SAFETY:" in c_text and has_deletion_inside:
                     safety_lines.add(c_end)
                 if has_deleted_allow or (
-                    ("hygiene-allow:" in c_text or _DIVERGENCE_TEXT_RE.search(c_text))
+                    bool(_ALLOW_HEADER_RE.search(c_text) or _DIVERGENCE_RE.search(c_text))
                     and (has_deletion_inside or has_added_inside)
                 ):
                     banned_lines.add(c_end)
@@ -1192,7 +1251,7 @@ def parse_git_diff_changes(diff_text: str) -> dict[str, DiffFileChange]:
             change.deletion_anchors.add(hunk_after_line)
             if "SAFETY:" in deleted_blob:
                 change.safety_anchors.add(hunk_after_line)
-            if "hygiene-allow:" in deleted_blob or _DIVERGENCE_TEXT_RE.search(deleted_blob):
+            if _ALLOW_HEADER_RE.search(deleted_blob) or _DIVERGENCE_RE.search(deleted_blob):
                 change.allow_anchors.add(hunk_after_line)
             if _CFG_TEST_INLINE_RE.search(deleted_blob):
                 masked_deleted, _ = mask_comments_and_strings(deleted_blob)

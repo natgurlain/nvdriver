@@ -1426,6 +1426,37 @@ class RustHygieneTests(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
+            trailing_ml = src_dir / "trailing_ml.rs"
+            trailing_ml.write_text(
+                "pub fn f(a: &mut [u8]) {\n"
+                "    let _ = 1; /* hygiene-allow: unrelated statement\n"
+                "     * reason text\n"
+                "     */\n"
+                "    a.fill(0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            prose_mention = src_dir / "prose_mention.rs"
+            prose_mention.write_text(
+                "pub fn f(a: &mut [u8]) {\n"
+                "    /* Notes:\n"
+                "     * hygiene-allow: describes the annotation syntax\n"
+                "     * ordinary prose\n"
+                "     */\n"
+                "    a.fill(0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            split_cfg = src_dir / "split_cfg.rs"
+            split_cfg.write_text(
+                "#[cfg(\n"
+                "    test\n"
+                ")]\n"
+                "pub fn newly_prod(p: *const u32) -> u32 {\n"
+                "    unsafe { *p }\n"
+                "}\n",
+                encoding="utf-8",
+            )
             subprocess.run(["git", "add", "."], cwd=repo, check=True)
             subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
 
@@ -1523,6 +1554,36 @@ class RustHygieneTests(unittest.TestCase):
                 "mod tests {}\n",
                 encoding="utf-8",
             )
+            # 12. Editing reason text inside a trailing block comment must not flag following legacy fill.
+            trailing_ml.write_text(
+                "pub fn f(a: &mut [u8]) {\n"
+                "    let _ = 1; /* hygiene-allow: unrelated statement\n"
+                "     * updated reason\n"
+                "     */\n"
+                "    a.fill(0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # 13. Deleting prose mentioning `hygiene-allow:` must not flag following legacy fill.
+            prose_mention.write_text(
+                "pub fn f(a: &mut [u8]) {\n"
+                "    /* Notes:\n"
+                "     * ordinary prose\n"
+                "     */\n"
+                "    a.fill(0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # 14. Editing only the middle line of a split #[cfg(\n    test\n)] expands to the fn body.
+            split_cfg.write_text(
+                "#[cfg(\n"
+                '    feature = "gpu"\n'
+                ")]\n"
+                "pub fn newly_prod(p: *const u32) -> u32 {\n"
+                "    unsafe { *p }\n"
+                "}\n",
+                encoding="utf-8",
+            )
             subprocess.run(["git", "add", "."], cwd=repo, check=True)
 
             expected = [
@@ -1536,6 +1597,7 @@ class RustHygieneTests(unittest.TestCase):
                 ("src/nvidia/src/ml_safety.rs", 4, "missing_safety_comment"),
                 ("src/nvidia/src/mod_rename.rs", 4, "fill"),
                 ("src/nvidia/src/mod_rename.rs", 6, "fill"),
+                ("src/nvidia/src/split_cfg.rs", 5, "missing_safety_comment"),
                 ("src/nvidia/src/unsafe_body.rs", 2, "missing_safety_comment"),
             ]
             for args in (
