@@ -663,8 +663,44 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual(res["boot_policy"]["mode"], "unverified")
         self.assertFalse(res["boot_policy"]["half_applied"])
         self.assertTrue(res["boot_policy"]["has_ambiguous_eof_escape"])
-        (self.etc / "modprobe.d/nvdriver.conf").unlink()
         (self.etc / "modules-load.d/nvdriver.conf").unlink()
+
+        # Unrelated ambiguous options line preserves certain prefix and known half_applied mismatch.
+        self.put(self.etc, "modprobe.d/nvdriver.conf", "blacklist nvidia\noptions nvidia_rs runtime_engines=1\\")
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertTrue(res["boot_policy"]["has_nvidia_rs_options"])
+        self.assertTrue(res["boot_policy"]["has_blacklist_nvidia"])
+        self.assertTrue(res["boot_policy"]["has_ambiguous_eof_escape"])
+        self.assertTrue(res["boot_policy"]["half_applied"])
+        self.assertTrue(any("half-applied" in w for w in res["warnings"]))
+        self.assertTrue(any("trailing backslash at EOF" in w for w in res["warnings"]))
+
+        # Trailing backslash directly on the options module name keeps has_nvidia_rs_options False.
+        self.put(self.etc, "modprobe.d/nvdriver.conf", "options nvidia_rs\\")
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertFalse(res["boot_policy"]["has_nvidia_rs_options"])
+        self.assertTrue(res["boot_policy"]["has_ambiguous_eof_escape"])
+
+        # Space before trailing backslash leaves `install nvidia` ambiguous (3rd token under kmod v33).
+        self.put(self.etc, "modprobe.d/10-inst-space.conf", "install nvidia \\")
+        self.put(self.etc, "modprobe.d/90-block.conf", "install nvidia /bin/false\n")
+        (self.etc / "modprobe.d/nvdriver.conf").unlink()
+        res = self.report()
+        self.assertTrue(res["boot_policy"]["has_unverified_install_override"])
+        self.assertFalse(res["boot_policy"]["has_blocking_install_override"])
+        self.assertFalse(res["boot_policy"]["blacklists_stock_nvidia"])
+        (self.etc / "modprobe.d/10-inst-space.conf").unlink()
+        (self.etc / "modprobe.d/90-block.conf").unlink()
+
+        # Redundant ambiguous blacklist line after a certain blacklist still reports half_applied.
+        self.put(self.etc, "modprobe.d/nvdriver.conf", "blacklist nvidia\nblacklist nvidia\\")
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertTrue(res["boot_policy"]["has_blacklist_nvidia"])
+        self.assertTrue(res["boot_policy"]["half_applied"])
+        (self.etc / "modprobe.d/nvdriver.conf").unlink()
 
         # Repeated wildcards match cleanly without backtracking.
         self.assertEqual(

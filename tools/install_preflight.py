@@ -219,12 +219,12 @@ def _read_policy_file(path):
 def _parse_modprobe_logical_lines(data):
     """Apply kmod-style backslash escaping and line continuations before skipping comments.
 
-    Returns `(lines, ambiguous_eof_line)`. A lone trailing backslash at EOF is
+    Returns `(lines, ambiguous_eof)`. A lone trailing backslash at EOF is
     version-dependent across kmod releases (v33 keeps it; v34.2 drops it), so a
-    non-comment trailing line is returned separately as `ambiguous_eof_line`.
+    non-comment trailing line is returned separately as `(stripped, last_token_ambiguous)`.
     """
     lines = []
-    ambiguous_eof_line = None
+    ambiguous_eof = None
     buf = []
     i = 0
     n = len(data)
@@ -239,9 +239,10 @@ def _parse_modprobe_logical_lines(data):
                 buf.append(nxt)
                 i += 2
                 continue
-            trailing = "".join(buf).strip()
-            if trailing and not trailing.startswith("#"):
-                ambiguous_eof_line = trailing
+            raw_trailing = "".join(buf)
+            stripped = raw_trailing.strip()
+            if stripped and not stripped.startswith("#"):
+                ambiguous_eof = (stripped, not raw_trailing[-1].isspace())
                 buf.clear()
             i += 1
             continue
@@ -258,7 +259,7 @@ def _parse_modprobe_logical_lines(data):
         stripped = "".join(buf).strip()
         if stripped and not stripped.startswith("#"):
             lines.append(stripped)
-    return lines, ambiguous_eof_line
+    return lines, ambiguous_eof
 
 
 def _iter_modprobe_logical_lines(data):
@@ -338,11 +339,12 @@ def _parse_modprobe_file_with_first_install(path):
     has_blocking_install = False
     has_unverified_install = False
     has_ambiguous_eof = False
+    ambiguous_nvidia_block = False
     first_install = None
     has_options = False
     if state == "readable":
-        lines, ambiguous_eof_line = _parse_modprobe_logical_lines(data)
-        has_ambiguous_eof = ambiguous_eof_line is not None
+        lines, ambiguous_eof = _parse_modprobe_logical_lines(data)
+        has_ambiguous_eof = ambiguous_eof is not None
         for line in lines:
             parts = line.split()
             if len(parts) >= 2:
@@ -369,13 +371,27 @@ def _parse_modprobe_file_with_first_install(path):
                                 first_install = "unverified"
                 elif parts[0] == "options" and mod == "nvidia_rs":
                     has_options = True
-        if ambiguous_eof_line is not None:
-            parts = ambiguous_eof_line.split()
-            if (len(parts) >= 3 and parts[0] == "install"
-                    and _match_kmod_install_pattern(parts[1], "nvidia") != "no_match"):
-                has_unverified_install = True
-                if first_install is None:
-                    first_install = "unverified"
+        if ambiguous_eof is not None:
+            amb_line, last_tok_amb = ambiguous_eof
+            parts = amb_line.split()
+            if len(parts) >= 2:
+                mod = parts[1].replace("-", "_")
+                if parts[0] == "blacklist" and mod == "nvidia":
+                    if len(parts) > 2 or not last_tok_amb:
+                        has_blacklist = True
+                    elif not has_blacklist:
+                        ambiguous_nvidia_block = True
+                elif parts[0] == "options" and mod == "nvidia_rs":
+                    if len(parts) > 2 or not last_tok_amb:
+                        has_options = True
+                elif (parts[0] == "install"
+                        and (len(parts) >= 3 or (len(parts) == 2 and not last_tok_amb))
+                        and _match_kmod_install_pattern(parts[1], "nvidia") != "no_match"):
+                    has_unverified_install = True
+                    if not has_blacklist and first_install is None:
+                        ambiguous_nvidia_block = True
+                    if first_install is None:
+                        first_install = "unverified"
     return {
         "state": state,
         "has_blacklist_nvidia": has_blacklist,
@@ -384,7 +400,7 @@ def _parse_modprobe_file_with_first_install(path):
         "has_ambiguous_eof_escape": has_ambiguous_eof,
         "blacklists_stock_nvidia": has_blacklist or has_blocking_install,
         "has_nvidia_rs_options": has_options,
-    }, first_install
+    }, first_install, ambiguous_nvidia_block
 
 
 def _parse_modprobe_file(path):
@@ -439,7 +455,7 @@ def boot_policy(etc_root, policy_roots=None):
     ext_bl = False
     has_blacklist = False
     has_ambiguous_eof = False
-    nvdriver_ambiguous_eof = False
+    nvdriver_ambiguous_block = False
     effective_install = None
     auto = False
     opts = False
@@ -467,7 +483,7 @@ def boot_policy(etc_root, policy_roots=None):
 
     for name in sorted(effective_modprobe):
         label, entry = effective_modprobe[name]
-        parsed, first_install = _parse_modprobe_file_with_first_install(entry)
+        parsed, first_install, ambiguous_nvidia_block = _parse_modprobe_file_with_first_install(entry)
         files[f"{label}/modprobe.d/{name}"] = parsed
         if parsed["has_blacklist_nvidia"]:
             has_blacklist = True
@@ -479,8 +495,8 @@ def boot_policy(etc_root, policy_roots=None):
             opts = True
         if parsed["has_ambiguous_eof_escape"]:
             has_ambiguous_eof = True
-            if label == "etc" and name == "nvdriver.conf":
-                nvdriver_ambiguous_eof = True
+        if label == "etc" and name == "nvdriver.conf" and ambiguous_nvidia_block:
+            nvdriver_ambiguous_block = True
         if effective_install is None and first_install is not None:
             effective_install = (label, name, first_install)
 
@@ -501,7 +517,7 @@ def boot_policy(etc_root, policy_roots=None):
 
     bad_dir = any(s not in ("visible", "missing") for s in dir_states.values())
     bad_file = any(e["state"] != "readable" for e in files.values())
-    half_applied = not (bad_dir or bad_file or nvdriver_ambiguous_eof) and auto != nv_bl
+    half_applied = not (bad_dir or bad_file or nvdriver_ambiguous_block) and auto != nv_bl
     if bad_dir or bad_file or has_unverified_install or has_ambiguous_eof:
         mode = "unverified"
     elif half_applied:
