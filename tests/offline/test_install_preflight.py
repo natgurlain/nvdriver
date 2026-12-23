@@ -765,6 +765,89 @@ class PreflightTest(unittest.TestCase):
         self.assertTrue(any("half-applied" in w for w in res["warnings"]))
         (self.etc / "modprobe.d/nvdriver.conf").unlink()
 
+        # Confirmed EOF module match (len >= 3) still shadows nvdriver.conf's ambiguous install.
+        self.put(
+            self.etc,
+            "modprobe.d/00-eof-custom.conf",
+            "install nvidia /sbin/modprobe --ignore-install nvidia\\",
+        )
+        self.put(self.etc, "modprobe.d/nvdriver.conf", "install nvidia /bin/false\\")
+        self.put(self.etc, "modules-load.d/nvdriver.conf", "nvidia_rs\n")
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertTrue(res["boot_policy"]["half_applied"])
+        self.assertTrue(any("half-applied" in w for w in res["warnings"]))
+        (self.etc / "modprobe.d/00-eof-custom.conf").unlink()
+        (self.etc / "modules-load.d/nvdriver.conf").unlink()
+
+        # Intra-file uncertain blocking candidate before definite blocking install keeps both flags.
+        self.put(
+            self.etc,
+            "modprobe.d/nvdriver.conf",
+            "install nvid[a /bin/false\ninstall nvidia /bin/false\n",
+        )
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertTrue(res["boot_policy"]["has_blocking_install_override"])
+        self.assertTrue(res["boot_policy"]["has_unverified_install_override"])
+        self.assertTrue(res["boot_policy"]["blacklists_stock_nvidia"])
+        self.assertTrue(res["boot_policy"]["half_applied"])
+        self.assertTrue(any("Blocking install override for nvidia" in w for w in res["warnings"]))
+        self.assertTrue(any("Unverified install override for nvidia" in w for w in res["warnings"]))
+        (self.etc / "modprobe.d/nvdriver.conf").unlink()
+
+        # Cross-file uncertain blocking candidate before definite blocking install keeps blocking.
+        self.put(self.etc, "modprobe.d/00-uncertain-block.conf", "install nvid[a /bin/false\n")
+        self.put(self.etc, "modprobe.d/90-block.conf", "install nvidia /bin/false\n")
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertTrue(res["boot_policy"]["has_blocking_install_override"])
+        self.assertTrue(res["boot_policy"]["has_unverified_install_override"])
+        self.assertTrue(res["boot_policy"]["blacklists_stock_nvidia"])
+        (self.etc / "modprobe.d/00-uncertain-block.conf").unlink()
+
+        # Cross-file uncertain non-blocking candidate before definite blocking install stays unverified.
+        self.put(
+            self.etc,
+            "modprobe.d/00-uncertain-nonblock.conf",
+            "install nvid[a /sbin/modprobe --ignore-install nvidia\n",
+        )
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertFalse(res["boot_policy"]["has_blocking_install_override"])
+        self.assertTrue(res["boot_policy"]["has_unverified_install_override"])
+        self.assertFalse(res["boot_policy"]["blacklists_stock_nvidia"])
+        (self.etc / "modprobe.d/90-block.conf").unlink()
+
+        # Uncertain non-blocking (cross-file or intra-file) or mixed uncertain candidates
+        # competing with nvdriver.conf blocking policy suppress misleading half_applied.
+        self.put(self.etc, "modules-load.d/nvdriver.conf", "nvidia_rs\n")
+        self.put(self.etc, "modprobe.d/nvdriver.conf", "install nvidia /bin/false\n")
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertFalse(res["boot_policy"]["half_applied"])
+        (self.etc / "modprobe.d/00-uncertain-nonblock.conf").unlink()
+
+        for body in (
+            "install nvid[a /sbin/modprobe --ignore-install nvidia\ninstall nvidia /bin/false\n",
+            "install nvid[a /bin/false\ninstall nvid[b /sbin/modprobe --ignore-install nvidia\n",
+        ):
+            self.put(self.etc, "modprobe.d/nvdriver.conf", body)
+            res = self.report()
+            self.assertEqual(res["boot_policy"]["mode"], "unverified")
+            self.assertFalse(res["boot_policy"]["half_applied"])
+
+        self.put(self.etc, "modprobe.d/00-uncertain-block.conf", "install nvid[a /bin/false\n")
+        self.put(self.etc, "modprobe.d/nvdriver.conf", "install nvidia /bin/false\n")
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertTrue(res["boot_policy"]["has_blocking_install_override"])
+        self.assertTrue(res["boot_policy"]["blacklists_stock_nvidia"])
+        self.assertFalse(res["boot_policy"]["half_applied"])
+        (self.etc / "modprobe.d/00-uncertain-block.conf").unlink()
+        (self.etc / "modprobe.d/nvdriver.conf").unlink()
+        (self.etc / "modules-load.d/nvdriver.conf").unlink()
+
         # Repeated wildcards match cleanly without backtracking.
         self.assertEqual(
             preflight._match_kmod_install_pattern("*" * 30 + "x", "nvidia"),

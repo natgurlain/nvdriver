@@ -333,6 +333,9 @@ def _match_kmod_install_pattern(pattern, target="nvidia"):
     return "match" if compiled.fullmatch(target) else "no_match"
 
 
+_BLOCKING_INSTALL_CMDS = frozenset({"/bin/false", "/usr/bin/false", "/bin/true", "/usr/bin/true"})
+
+
 def _parse_modprobe_file_with_first_install(path):
     state, data = _read_policy_file(path)
     has_blacklist = False
@@ -341,8 +344,8 @@ def _parse_modprobe_file_with_first_install(path):
     has_ambiguous_eof = False
     ambiguous_blacklist = False
     ambiguous_install = False
-    first_install = None
-    confirmed_install_match = False
+    confirmed_install = None
+    uncertain_before_confirmed = None
     has_options = False
     if state == "readable":
         lines, ambiguous_eof = _parse_modprobe_logical_lines(data)
@@ -355,23 +358,26 @@ def _parse_modprobe_file_with_first_install(path):
                     has_blacklist = True
                 elif parts[0] == "install" and len(parts) >= 3:
                     match_state = _match_kmod_install_pattern(parts[1], "nvidia")
+                    is_blocking_cmd = len(parts) == 3 and parts[2] in _BLOCKING_INSTALL_CMDS
                     if match_state == "unverified":
                         has_unverified_install = True
-                        if first_install is None:
-                            first_install = "unverified"
+                        if confirmed_install is None:
+                            if is_blocking_cmd:
+                                if not has_blacklist:
+                                    ambiguous_install = True
+                                if uncertain_before_confirmed is None:
+                                    uncertain_before_confirmed = "blocking"
+                            else:
+                                uncertain_before_confirmed = "non_blocking"
                     elif match_state == "match":
-                        confirmed_install_match = True
-                        cmd = parts[2:]
-                        if len(cmd) == 1 and cmd[0] in (
-                            "/bin/false", "/usr/bin/false", "/bin/true", "/usr/bin/true"
-                        ):
+                        if is_blocking_cmd:
                             has_blocking_install = True
-                            if first_install is None:
-                                first_install = "blocking"
+                            if confirmed_install is None:
+                                confirmed_install = "blocking"
                         else:
                             has_unverified_install = True
-                            if first_install is None:
-                                first_install = "unverified"
+                            if confirmed_install is None:
+                                confirmed_install = "unverified"
                 elif parts[0] == "options" and mod == "nvidia_rs":
                     has_options = True
         if ambiguous_eof is not None:
@@ -387,14 +393,19 @@ def _parse_modprobe_file_with_first_install(path):
                 elif parts[0] == "options" and mod == "nvidia_rs":
                     if len(parts) > 2:
                         has_options = True
-                elif (parts[0] == "install"
-                        and (len(parts) >= 3 or (len(parts) == 2 and not last_tok_amb))
-                        and _match_kmod_install_pattern(parts[1], "nvidia") != "no_match"):
-                    has_unverified_install = True
-                    if not has_blacklist and not confirmed_install_match:
-                        ambiguous_install = True
-                    if first_install is None:
-                        first_install = "unverified"
+                elif parts[0] == "install" and (
+                    len(parts) >= 3 or (len(parts) == 2 and not last_tok_amb)
+                ):
+                    match_state = _match_kmod_install_pattern(parts[1], "nvidia")
+                    if match_state != "no_match":
+                        has_unverified_install = True
+                        if not has_blacklist and confirmed_install is None:
+                            ambiguous_install = True
+                        if confirmed_install is None:
+                            if len(parts) >= 3 and match_state == "match":
+                                confirmed_install = "unverified"
+                            else:
+                                uncertain_before_confirmed = "non_blocking"
     return {
         "state": state,
         "has_blacklist_nvidia": has_blacklist,
@@ -403,7 +414,7 @@ def _parse_modprobe_file_with_first_install(path):
         "has_ambiguous_eof_escape": has_ambiguous_eof,
         "blacklists_stock_nvidia": has_blacklist or has_blocking_install,
         "has_nvidia_rs_options": has_options,
-    }, first_install, confirmed_install_match, ambiguous_blacklist, ambiguous_install
+    }, uncertain_before_confirmed, confirmed_install, ambiguous_blacklist, ambiguous_install
 
 
 def _parse_modprobe_file(path):
@@ -460,8 +471,10 @@ def boot_policy(etc_root, policy_roots=None):
     has_ambiguous_eof = False
     nvdriver_ambiguous_blacklist = False
     nvdriver_ambiguous_install = False
-    effective_install = None
-    effective_install_confirmed_match = False
+    confirmed_install = None
+    saw_uncertain_before_confirmed = False
+    uncertain_all_blocking = True
+    uncertain_all_in_nvdriver = True
     auto = False
     opts = False
 
@@ -488,7 +501,7 @@ def boot_policy(etc_root, policy_roots=None):
 
     for name in sorted(effective_modprobe):
         label, entry = effective_modprobe[name]
-        parsed, first_install, confirmed_match, amb_blacklist, amb_install = _parse_modprobe_file_with_first_install(entry)
+        parsed, file_uncertain, file_confirmed, amb_blacklist, amb_install = _parse_modprobe_file_with_first_install(entry)
         files[f"{label}/modprobe.d/{name}"] = parsed
         if parsed["has_blacklist_nvidia"]:
             has_blacklist = True
@@ -503,20 +516,43 @@ def boot_policy(etc_root, policy_roots=None):
         if label == "etc" and name == "nvdriver.conf":
             if amb_blacklist:
                 nvdriver_ambiguous_blacklist = True
-            if amb_install and not effective_install_confirmed_match:
+            if (amb_install or file_uncertain == "blocking") and confirmed_install is None:
                 nvdriver_ambiguous_install = True
-        if effective_install is None and first_install is not None:
-            effective_install = (label, name, first_install)
-        if confirmed_match:
-            effective_install_confirmed_match = True
+        if confirmed_install is None:
+            if file_uncertain is not None:
+                saw_uncertain_before_confirmed = True
+                if file_uncertain != "blocking":
+                    uncertain_all_blocking = False
+                if not (label == "etc" and name == "nvdriver.conf"):
+                    uncertain_all_in_nvdriver = False
+            if file_confirmed is not None:
+                confirmed_install = (label, name, file_confirmed)
 
-    has_blocking_install = effective_install is not None and effective_install[2] == "blocking"
-    has_unverified_install = effective_install is not None and effective_install[2] == "unverified"
+    has_blocking_install = (
+        confirmed_install is not None
+        and confirmed_install[2] == "blocking"
+        and (not saw_uncertain_before_confirmed or uncertain_all_blocking)
+    )
+    has_unverified_install = saw_uncertain_before_confirmed or (
+        confirmed_install is not None and confirmed_install[2] == "unverified"
+    )
+    nvdriver_has_confirmed_blocking = (
+        confirmed_install is not None
+        and confirmed_install[0] == "etc"
+        and confirmed_install[1] == "nvdriver.conf"
+        and confirmed_install[2] == "blocking"
+    )
     if has_blocking_install:
-        if effective_install[0] == "etc" and effective_install[1] == "nvdriver.conf":
-            nv_bl = True
+        if nvdriver_has_confirmed_blocking:
+            if not saw_uncertain_before_confirmed or uncertain_all_in_nvdriver:
+                nv_bl = True
+            else:
+                ext_bl = True
+                nvdriver_ambiguous_install = True
         else:
             ext_bl = True
+    elif nvdriver_has_confirmed_blocking and saw_uncertain_before_confirmed:
+        nvdriver_ambiguous_install = True
 
     for name in sorted(effective_modules_load):
         label, entry = effective_modules_load[name]
