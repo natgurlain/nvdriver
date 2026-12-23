@@ -306,11 +306,11 @@ def _skip_rust_label_prefix(masked: str, idx: int) -> int:
             i += 1
         else:
             break
-    while i < n and masked[i] in " \t\r\n":
+    while i < n and masked[i].isspace():
         i += 1
     if i < n and masked[i] == ":" and not (i + 1 < n and masked[i + 1] == ":"):
         i += 1
-        while i < n and masked[i] in " \t\r\n":
+        while i < n and masked[i].isspace():
             i += 1
         return i
     return idx

@@ -174,6 +174,18 @@ class RustHygieneTests(unittest.TestCase):
         nfd_findings = hygiene.scan_source("src/nvidia/src/a.rs", cfg_test_nfd_labeled_while)
         self.assertEqual([(f.line, f.check) for f in nfd_findings], [(6, "from_le_bytes")])
 
+        cfg_test_ff_labeled_while = (
+            "pub fn f(a: i32, b: i32) {\n"
+            "    #[cfg(test)]\n"
+            "    'outer\f:\fwhile a < b {\n"
+            "        break 'outer;\n"
+            "    }\n"
+            "    let _ = u32::from_le_bytes([0; 4]);\n"
+            "}\n"
+        )
+        ff_findings = hygiene.scan_source("src/nvidia/src/a.rs", cfg_test_ff_labeled_while)
+        self.assertEqual([(f.line, f.check) for f in ff_findings], [(6, "from_le_bytes")])
+
     def test_banned_patterns_and_suppressions(self):
         bad_src = (
             "fn f(a: &mut [u8], b: &[u8], s: &str) {\n"
