@@ -280,16 +280,19 @@ def _skip_char_literal(src: str, idx: int) -> int | None:
     return None
 
 
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_LABEL_PREFIX_RE = re.compile(r"'(?:r#)?[A-Za-z_][A-Za-z0-9_]*\s*:\s*")
+
+
 def _skip_rust_item_prefix(masked: str, idx: int) -> str | None:
     """Return the item keyword after optional visibility/qualifiers, or None."""
     n = len(masked)
     i = idx
-    ident_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
     item_keywords = {"fn", "struct", "enum", "trait", "impl", "union", "mod", "type"}
     while i < n:
         while i < n and masked[i] in " \t\r\n":
             i += 1
-        m = ident_re.match(masked, i)
+        m = _IDENT_RE.match(masked, i)
         if not m:
             return None
         tok = m.group(0)
@@ -427,8 +430,17 @@ def mask_cfg_test_items(masked: str) -> str:
                                 continue
                         break
                     # Items (fn/struct/enum/trait/impl/union/mod/type) never end at `,`.
-                    # For fields/variants/arms, track `<...>` depth for `,` only.
+                    # Track `<...>` depth for both items (to skip braced const-generic
+                    # defaults) and fields/variants/arms (for `,` and braced const generics);
+                    # control-flow statements (`if`/`while`/`match`/`for`) still end at `{`.
                     is_item = _skip_rust_item_prefix(masked, j) is not None
+                    m_label = _LABEL_PREFIX_RE.match(masked, j)
+                    m_head = _IDENT_RE.match(masked, m_label.end() if m_label else j)
+                    is_control_flow = (
+                        not is_item
+                        and m_head is not None
+                        and m_head.group(0) in {"if", "while", "match", "for"}
+                    )
                     paren = 0
                     brack = 0
                     angle = 0
@@ -445,7 +457,7 @@ def mask_cfg_test_items(masked: str) -> str:
                             brack += 1
                         elif c == "]" and brack > 0:
                             brack -= 1
-                        elif not is_item and paren == 0 and brack == 0:
+                        elif paren == 0 and brack == 0:
                             if c == "-" and nxt == ">":
                                 k += 2
                                 continue
@@ -466,8 +478,6 @@ def mask_cfg_test_items(masked: str) -> str:
                                 angle += 1
                             elif c == ">" and angle > 0:
                                 angle -= 1
-                            elif c == "=":
-                                angle = 0
                         if paren == 0 and brack == 0:
                             if c == ";":
                                 item_end = k + 1
@@ -481,6 +491,9 @@ def mask_cfg_test_items(masked: str) -> str:
                                 break
                             if c == "{":
                                 brace_end = _find_matching_delim(masked, k, "{", "}")
+                                if angle > 0 and not is_control_flow:
+                                    k = brace_end + 1 if brace_end < n else n
+                                    continue
                                 item_end = brace_end + 1 if brace_end < n else n
                                 break
                         k += 1
@@ -829,6 +842,12 @@ def _write_line(stream: TextIO, text: str) -> None:
         print(safe, file=stream)
 
 
+def _normalize_anchor(anchor: str) -> Path:
+    if os.name == "posix" and anchor.startswith("/"):
+        return Path("/")
+    return Path(anchor)
+
+
 def _resolve_staged_candidate(
     resolved_root: Path,
     raw: str,
@@ -839,7 +858,7 @@ def _resolve_staged_candidate(
     """Resolve symlinks only for components not protected by git index identity."""
     p = Path(raw)
     if p.is_absolute():
-        cur = Path(p.anchor)
+        cur = _normalize_anchor(p.anchor)
         queue = list(p.parts[1:])
     else:
         cur = resolved_root
@@ -850,7 +869,20 @@ def _resolve_staged_candidate(
         if part in ("", "."):
             continue
         if part == "..":
-            cur = cur.parent
+            # Follow any protected symlink directory before stepping to `..`
+            # so `A/../a.rs` resolves relative to A's physical target directory,
+            # while still failing on symlink cycles, dangling symlinks, or files.
+            tail_parts: list[str] = []
+            ancestor = cur
+            while not os.path.lexists(ancestor) and ancestor != ancestor.parent:
+                tail_parts.append(ancestor.name)
+                ancestor = ancestor.parent
+            resolved_anc = ancestor.resolve(strict=True)
+            if not resolved_anc.is_dir():
+                raise NotADirectoryError(f"not a directory: {raw}")
+            for tail_part in reversed(tail_parts):
+                resolved_anc = resolved_anc / tail_part
+            cur = resolved_anc.parent
             continue
         nxt = cur / part
         try:
@@ -867,7 +899,7 @@ def _resolve_staged_candidate(
                 raise OSError(f"too many levels of symbolic links: {raw}")
             target = Path(os.readlink(nxt))
             if target.is_absolute():
-                cur = Path(target.anchor)
+                cur = _normalize_anchor(target.anchor)
                 queue = list(target.parts[1:]) + queue
             else:
                 # Resolve protected symlink ancestors so relative targets expand

@@ -114,6 +114,42 @@ class RustHygieneTests(unittest.TestCase):
         mg_findings = hygiene.scan_source("src/nvidia/src/a.rs", match_guard_cfg_test)
         self.assertEqual([(f.line, f.check) for f in mg_findings], [(5, "missing_safety_comment")])
 
+        const_generic_cfg_test = (
+            "#[cfg(test)]\n"
+            "struct T<const N: usize = { 1 + 1 }> {\n"
+            "    bad: [u8; u32::from_le_bytes([0; 4]) as usize],\n"
+            "}\n"
+            "pub fn prod() {\n"
+            "    let _ = u32::from_le_bytes([0; 4]);\n"
+            "}\n"
+        )
+        cg_findings = hygiene.scan_source("src/nvidia/src/a.rs", const_generic_cfg_test)
+        self.assertEqual([(f.line, f.check) for f in cg_findings], [(6, "from_le_bytes")])
+
+        cfg_test_if = (
+            "pub fn f(a: i32, b: i32) {\n"
+            "    #[cfg(test)]\n"
+            "    if a < b {\n"
+            "        let _ = u32::from_le_bytes([0; 4]);\n"
+            "    }\n"
+            "    let _ = u32::from_le_bytes([0; 4]);\n"
+            "}\n"
+        )
+        if_findings = hygiene.scan_source("src/nvidia/src/a.rs", cfg_test_if)
+        self.assertEqual([(f.line, f.check) for f in if_findings], [(6, "from_le_bytes")])
+
+        cfg_test_labeled_while = (
+            "pub fn f(a: i32, b: i32) {\n"
+            "    #[cfg(test)]\n"
+            "    'outer: while a < b {\n"
+            "        break 'outer;\n"
+            "    }\n"
+            "    let _ = u32::from_le_bytes([0; 4]);\n"
+            "}\n"
+        )
+        lw_findings = hygiene.scan_source("src/nvidia/src/a.rs", cfg_test_labeled_while)
+        self.assertEqual([(f.line, f.check) for f in lw_findings], [(6, "from_le_bytes")])
+
     def test_banned_patterns_and_suppressions(self):
         bad_src = (
             "fn f(a: &mut [u8], b: &[u8], s: &str) {\n"
@@ -701,10 +737,45 @@ class RustHygieneTests(unittest.TestCase):
             esc_dir.rmdir()
             esc_dir.symlink_to(outside_sub)
             (outside_sub / "escape.rs").symlink_to("../real.rs")
-            self.assertEqual(
-                hygiene.main(["--repo-root", str(repo), "--staged", "src/nvidia/src/E/escape.rs"]),
-                2,
-            )
+            err_buf = io.StringIO()
+            with mock.patch("sys.stderr", err_buf):
+                rc = hygiene.main(
+                    ["--repo-root", str(repo), "--staged", "src/nvidia/src/E/escape.rs"]
+                )
+            self.assertEqual(rc, 2)
+            self.assertNotIn("explicit path not found", err_buf.getvalue())
+            self.assertIn("is not in the subpath", err_buf.getvalue())
+            # Double-slash absolute POSIX path still normalizes to the repo root
+            # both for explicit arguments (p.anchor) and symlink targets (target.anchor).
+            if os.name == "posix":
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = hygiene.main(
+                        [
+                            "--repo-root",
+                            str(repo),
+                            "--staged",
+                            "--json",
+                            f"/{repo}/src/nvidia/src/a.rs",
+                        ]
+                    )
+                self.assertEqual(rc, 1)
+                self.assertEqual(
+                    [item["path"] for item in json.loads(buf.getvalue())],
+                    ["src/nvidia/src/a.rs"],
+                )
+                dbl_link = repo / "dbl_target_link"
+                dbl_link.symlink_to(f"/{repo}/src/nvidia/src/a.rs")
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = hygiene.main(
+                        ["--repo-root", str(repo), "--staged", "--json", "dbl_target_link"]
+                    )
+                self.assertEqual(rc, 1)
+                self.assertEqual(
+                    [item["path"] for item in json.loads(buf.getvalue())],
+                    ["src/nvidia/src/a.rs"],
+                )
             # Symlink loop fails cleanly with exit 2 instead of hanging.
             loop_a = repo / "loop_a"
             loop_b = repo / "loop_b"
@@ -714,6 +785,58 @@ class RustHygieneTests(unittest.TestCase):
                 hygiene.main(["--repo-root", str(repo), "--staged", "loop_a"]),
                 2,
             )
+
+    def test_staged_parent_traversal_after_replaced_indexed_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            src_root = repo / "src/nvidia/src"
+            dir_a = src_root / "A"
+            dir_b = src_root / "B"
+            dir_b_sub = dir_b / "sub"
+            dir_a.mkdir(parents=True)
+            dir_b_sub.mkdir(parents=True)
+            (src_root / "a.rs").write_text("pub fn clean() {}\n", encoding="utf-8")
+            (dir_b / "a.rs").write_text(
+                "pub fn bad() { let _ = u32::from_le_bytes([0; 4]); }\n",
+                encoding="utf-8",
+            )
+            (dir_a / "mod.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            (dir_a / "mod.rs").unlink()
+            dir_a.rmdir()
+            dir_a.symlink_to(dir_b_sub)
+
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = hygiene.main(
+                    ["--repo-root", str(repo), "--staged", "--json", "src/nvidia/src/A/../a.rs"]
+                )
+            self.assertEqual(rc, 1)
+            self.assertEqual(
+                [item["path"] for item in json.loads(buf.getvalue())],
+                ["src/nvidia/src/B/a.rs"],
+            )
+
+            # Replacing indexed A with a symlink loop, dangling symlink, or file symlink
+            # must fail with exit 2 instead of silently traversing into sibling a.rs.
+            for target_path, expected_err in (
+                (dir_a, "Too many levels of symbolic links"),
+                (dir_b / "missing_dir", "No such file or directory"),
+                (dir_b / "a.rs", "not a directory"),
+            ):
+                dir_a.unlink()
+                dir_a.symlink_to(target_path)
+                err_buf = io.StringIO()
+                with mock.patch("sys.stderr", err_buf):
+                    rc = hygiene.main(
+                        ["--repo-root", str(repo), "--staged", "src/nvidia/src/A/../a.rs"]
+                    )
+                self.assertEqual(rc, 2)
+                self.assertIn(expected_err, err_buf.getvalue())
 
     def test_non_ascii_filename_under_ascii_stdout(self):
         with tempfile.TemporaryDirectory() as td:
