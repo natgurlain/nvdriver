@@ -1260,6 +1260,33 @@ _GIT_REPO_LOC_VARS = frozenset({
 })
 
 
+def _git_rev_parse_path(
+    cwd: Path, flag: str, env: dict[str, str], *, required: bool
+) -> Path | None:
+    proc = subprocess.run(
+        ["git", "rev-parse", flag],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        if required:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"git rev-parse {flag} failed (rc={proc.returncode}): {err}")
+        return None
+    raw = proc.stdout.decode("utf-8", errors="surrogateescape")
+    if raw.endswith("\r\n"):
+        raw = raw[:-2]
+    elif raw.endswith("\n"):
+        raw = raw[:-1]
+    if not raw:
+        if required:
+            raise RuntimeError(f"git rev-parse {flag} returned empty path")
+        return None
+    return (cwd / raw).resolve()
+
+
 def _git_repo_env(repo_root: Path) -> dict[str, str]:
     """Return an env that pins git commands to `repo_root` without dropping same-repo index overrides."""
     env = {k: v for k, v in os.environ.items() if k not in _GIT_REPO_LOC_VARS}
@@ -1271,21 +1298,11 @@ def _git_repo_env(repo_root: Path) -> dict[str, str]:
         return env
 
     probe_env = {k: v for k, v in env.items() if k != "GIT_INDEX_FILE"}
-    probe = subprocess.run(
-        ["git", "rev-parse", "--git-dir", "--show-toplevel", "--git-common-dir"],
-        cwd=repo_root,
-        env=probe_env,
-        capture_output=True,
-        check=False,
-    )
-    lines = probe.stdout.decode("utf-8", errors="surrogateescape").splitlines()
-    if probe.returncode != 0 or len(lines) != 3:
-        env.pop("GIT_INDEX_FILE", None)
-        return env
-
-    target_git_dir = (repo_root / lines[0]).resolve()
-    target_toplevel = (repo_root / lines[1]).resolve()
-    target_common_dir = (repo_root / lines[2]).resolve()
+    target_git_dir = _git_rev_parse_path(repo_root, "--git-dir", probe_env, required=True)
+    target_toplevel = _git_rev_parse_path(repo_root, "--show-toplevel", probe_env, required=True)
+    target_common_dir = _git_rev_parse_path(repo_root, "--git-common-dir", probe_env, required=True)
+    if target_git_dir is None or target_toplevel is None or target_common_dir is None:
+        raise RuntimeError("git rev-parse returned no repository path")
 
     raw_git_dir = os.environ.get("GIT_DIR", "")
     raw_work_tree = os.environ.get("GIT_WORK_TREE", "")
@@ -1301,24 +1318,23 @@ def _git_repo_env(repo_root: Path) -> dict[str, str]:
 
     abs_index = Path(os.path.abspath(raw_index))
     resolved_index = abs_index.resolve()
-    in_target_git_dir = target_git_dir in resolved_index.parents
-    keep_index = in_target_git_dir or has_repo_var
+    worktrees_dir = target_common_dir / "worktrees"
+    in_own_git_dir = target_git_dir in resolved_index.parents and not (
+        target_git_dir == target_common_dir and worktrees_dir in resolved_index.parents
+    )
+    if target_common_dir in resolved_index.parents and not in_own_git_dir:
+        env.pop("GIT_INDEX_FILE", None)
+        return env
+
+    keep_index = in_own_git_dir or has_repo_var
     if not keep_index:
         # Without explicit repo-location vars, only keep an external index when
         # the caller's cwd itself belongs to the exact same repository (not
         # another repo or a nested repo under `repo_root`).
         caller_cwd = Path.cwd()
-        cwd_probe = subprocess.run(
-            ["git", "rev-parse", "--git-dir", "--git-common-dir"],
-            cwd=caller_cwd,
-            env=probe_env,
-            capture_output=True,
-            check=False,
-        )
-        cwd_lines = cwd_probe.stdout.decode("utf-8", errors="surrogateescape").splitlines()
-        if cwd_probe.returncode == 0 and len(cwd_lines) == 2:
-            cwd_git_dir = (caller_cwd / cwd_lines[0]).resolve()
-            cwd_common_dir = (caller_cwd / cwd_lines[1]).resolve()
+        cwd_git_dir = _git_rev_parse_path(caller_cwd, "--git-dir", probe_env, required=False)
+        cwd_common_dir = _git_rev_parse_path(caller_cwd, "--git-common-dir", probe_env, required=False)
+        if cwd_git_dir is not None and cwd_common_dir is not None:
             keep_index = (
                 cwd_git_dir == target_git_dir and cwd_common_dir == target_common_dir
             )

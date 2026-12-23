@@ -2066,6 +2066,157 @@ class RustHygieneTests(unittest.TestCase):
             finally:
                 os.chdir(prev_cwd)
 
+    def test_git_worktree_index_isolation_and_newline_repo_path(self):
+        def init_repo(path: Path) -> None:
+            path.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=path, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=path, check=True)
+            src_dir = path / "src/nvidia/src"
+            src_dir.mkdir(parents=True)
+            (src_dir / "lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=path, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=path, check=True)
+
+        def run_staged(repo_root: Path, env_overrides: dict[str, str]) -> tuple[int, list[tuple[str, int, str]]]:
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, env_overrides):
+                with mock.patch("sys.stdout", buf):
+                    rc = hygiene.main(["--repo-root", str(repo_root), "--staged", "--json"])
+            raw = buf.getvalue().strip()
+            findings = (
+                [(item["path"], item["line"], item["check"]) for item in json.loads(raw)]
+                if raw
+                else []
+            )
+            return rc, findings
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            main_repo = root / "main"
+            wt = root / "wt"
+            init_repo(main_repo)
+            subprocess.run(
+                ["git", "worktree", "add", "-q", "-b", "wt-branch", str(wt), "HEAD"],
+                cwd=main_repo,
+                check=True,
+            )
+
+            # Stage an undocumented unsafe block in main_repo's default index.
+            (main_repo / "src/nvidia/src/main_bad.rs").write_text(
+                "pub fn main_bad(p: *const u32) -> u32 {\n"
+                "    unsafe { *p }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "src/nvidia/src/main_bad.rs"], cwd=main_repo, check=True)
+
+            wt_git_dir_raw = subprocess.check_output(
+                ["git", "rev-parse", "--git-dir"], cwd=wt
+            ).decode("utf-8").rstrip("\n")
+            wt_git_dir = (wt / wt_git_dir_raw).resolve()
+            wt_index = wt_git_dir / "index"
+            wt_alt_index = wt_git_dir / "alt-index"
+
+            # Populate wt's alternate index with wt_alt.rs.
+            wt_alt_env = dict(os.environ, GIT_INDEX_FILE=str(wt_alt_index))
+            subprocess.run(["git", "read-tree", "HEAD"], cwd=wt, env=wt_alt_env, check=True)
+            (wt / "src/nvidia/src/wt_alt.rs").write_text(
+                "pub fn wt_alt(p: *const u32) -> u32 {\n"
+                "    unsafe { *p }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "src/nvidia/src/wt_alt.rs"], cwd=wt, env=wt_alt_env, check=True)
+
+            prev_cwd = os.getcwd()
+            try:
+                # 1a. Main repo rejects linked worktree index WITHOUT GIT_DIR.
+                os.chdir(main_repo)
+                rc, findings = run_staged(main_repo, {"GIT_INDEX_FILE": str(wt_index)})
+                self.assertEqual(rc, 1)
+                self.assertEqual(findings, [("src/nvidia/src/main_bad.rs", 2, "missing_safety_comment")])
+
+                # 1b. Main repo rejects linked worktree index WITH GIT_DIR set to main_repo/.git.
+                rc, findings = run_staged(
+                    main_repo,
+                    {
+                        "GIT_DIR": str(main_repo / ".git"),
+                        "GIT_INDEX_FILE": str(wt_index),
+                    },
+                )
+                self.assertEqual(rc, 1)
+                self.assertEqual(findings, [("src/nvidia/src/main_bad.rs", 2, "missing_safety_comment")])
+
+                # 1c. Linked worktree preserves its OWN alternate index.
+                os.chdir(wt)
+                rc, findings = run_staged(wt, {"GIT_INDEX_FILE": str(wt_alt_index)})
+                self.assertEqual(rc, 1)
+                self.assertEqual(findings, [("src/nvidia/src/wt_alt.rs", 2, "missing_safety_comment")])
+
+                # 1d. Linked worktree rejects main repo index even WITH GIT_DIR set to wt_git_dir.
+                (wt / "src/nvidia/src/wt_bad.rs").write_text(
+                    "pub fn wt_bad(p: *const u32) -> u32 {\n"
+                    "    unsafe { *p }\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                subprocess.run(["git", "add", "src/nvidia/src/wt_bad.rs"], cwd=wt, check=True)
+                rc, findings = run_staged(
+                    wt,
+                    {
+                        "GIT_DIR": str(wt_git_dir),
+                        "GIT_INDEX_FILE": str(main_repo / ".git/index"),
+                    },
+                )
+                self.assertEqual(rc, 1)
+                self.assertEqual(findings, [("src/nvidia/src/wt_bad.rs", 2, "missing_safety_comment")])
+
+                # 2. Repository path containing a newline preserves valid alternate indexes.
+                if os.name == "posix":
+                    nl_repo = root / "line\nbreak"
+                    init_repo(nl_repo)
+                    nl_alt_index = nl_repo / ".git/alt-index"
+                    nl_ext_index = root / "nl-ext-index"
+                    (nl_repo / "src/nvidia/src/nl_bad.rs").write_text(
+                        "pub fn nl_bad(p: *const u32) -> u32 {\n"
+                        "    unsafe { *p }\n"
+                        "}\n",
+                        encoding="utf-8",
+                    )
+                    for idx_path in (nl_alt_index, nl_ext_index):
+                        idx_env = dict(os.environ, GIT_INDEX_FILE=str(idx_path))
+                        subprocess.run(["git", "read-tree", "HEAD"], cwd=nl_repo, env=idx_env, check=True)
+                        subprocess.run(
+                            ["git", "add", "src/nvidia/src/nl_bad.rs"],
+                            cwd=nl_repo,
+                            env=idx_env,
+                            check=True,
+                        )
+                    rc, findings = run_staged(nl_repo, {"GIT_INDEX_FILE": str(nl_alt_index)})
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(findings, [("src/nvidia/src/nl_bad.rs", 2, "missing_safety_comment")])
+
+                    os.chdir(nl_repo)
+                    rc, findings = run_staged(nl_repo, {"GIT_INDEX_FILE": str(nl_ext_index)})
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(findings, [("src/nvidia/src/nl_bad.rs", 2, "missing_safety_comment")])
+
+                # 3. Fail closed when --repo-root is not a git repo and GIT_INDEX_FILE is set.
+                non_git_dir = root / "not-a-repo"
+                non_git_dir.mkdir()
+                err_buf = io.StringIO()
+                with mock.patch("sys.stderr", err_buf):
+                    rc, findings = run_staged(
+                        non_git_dir,
+                        {"GIT_INDEX_FILE": str(main_repo / ".git/index")},
+                    )
+                self.assertEqual(rc, 2)
+                self.assertEqual(findings, [])
+                self.assertIn("git rev-parse --git-dir failed", err_buf.getvalue())
+            finally:
+                os.chdir(prev_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()
