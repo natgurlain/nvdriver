@@ -27,6 +27,7 @@ import re
 import subprocess
 import sys
 from typing import TextIO
+import unicodedata
 
 DEFAULT_ROOTS = ("src/nvidia/src", "src/nvidia/kernel")
 
@@ -281,7 +282,38 @@ def _skip_char_literal(src: str, idx: int) -> int | None:
 
 
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_LABEL_PREFIX_RE = re.compile(r"'(?:r#)?[^\W\d]\w*\s*:\s*")
+
+
+def _skip_rust_label_prefix(masked: str, idx: int) -> int:
+    """Skip an optional Rust loop label `'label:` (including Unicode combining marks)."""
+    n = len(masked)
+    if idx >= n or masked[idx] != "'":
+        return idx
+    i = idx + 1
+    if masked[i : i + 2] == "r#":
+        i += 2
+    if i >= n:
+        return idx
+    first = masked[i]
+    first_cat = unicodedata.category(first)
+    if not (first == "_" or first_cat[0] == "L" or first_cat == "Nl"):
+        return idx
+    i += 1
+    while i < n:
+        ch = masked[i]
+        cat = unicodedata.category(ch)
+        if ch == "_" or cat[0] in ("L", "N") or cat in ("Mn", "Mc", "Pc"):
+            i += 1
+        else:
+            break
+    while i < n and masked[i] in " \t\r\n":
+        i += 1
+    if i < n and masked[i] == ":" and not (i + 1 < n and masked[i + 1] == ":"):
+        i += 1
+        while i < n and masked[i] in " \t\r\n":
+            i += 1
+        return i
+    return idx
 
 
 def _skip_rust_item_prefix(masked: str, idx: int) -> str | None:
@@ -434,8 +466,7 @@ def mask_cfg_test_items(masked: str) -> str:
                     # defaults) and fields/variants/arms (for `,` and braced const generics);
                     # control-flow statements (`if`/`while`/`match`/`for`) still end at `{`.
                     is_item = _skip_rust_item_prefix(masked, j) is not None
-                    m_label = _LABEL_PREFIX_RE.match(masked, j)
-                    m_head = _IDENT_RE.match(masked, m_label.end() if m_label else j)
+                    m_head = _IDENT_RE.match(masked, _skip_rust_label_prefix(masked, j))
                     is_control_flow = (
                         not is_item
                         and m_head is not None

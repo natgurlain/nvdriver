@@ -162,6 +162,18 @@ class RustHygieneTests(unittest.TestCase):
         ulw_findings = hygiene.scan_source("src/nvidia/src/a.rs", cfg_test_unicode_labeled_while)
         self.assertEqual([(f.line, f.check) for f in ulw_findings], [(6, "from_le_bytes")])
 
+        cfg_test_nfd_labeled_while = (
+            "pub fn f(a: i32, b: i32) {\n"
+            "    #[cfg(test)]\n"
+            "    'e\u0301: while a < b {\n"
+            "        break 'e\u0301;\n"
+            "    }\n"
+            "    let _ = u32::from_le_bytes([0; 4]);\n"
+            "}\n"
+        )
+        nfd_findings = hygiene.scan_source("src/nvidia/src/a.rs", cfg_test_nfd_labeled_while)
+        self.assertEqual([(f.line, f.check) for f in nfd_findings], [(6, "from_le_bytes")])
+
     def test_banned_patterns_and_suppressions(self):
         bad_src = (
             "fn f(a: &mut [u8], b: &[u8], s: &str) {\n"
