@@ -2,6 +2,7 @@
 """Offline unit tests for benchmark, parity, arch-gate, and register-sampling tools."""
 from __future__ import annotations
 
+import ast
 import importlib.util
 import io
 import json
@@ -9,6 +10,7 @@ from contextlib import redirect_stdout
 import os
 from pathlib import Path
 import subprocess
+import symtable
 import sys
 import tempfile
 import unittest
@@ -305,6 +307,118 @@ class TestLlamaAndPerfBench(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(proc.returncode, 0, f"py_compile failed for {rel}: {proc.stderr}")
+
+    def test_no_undefined_or_deleted_closure_vars_in_perf_bench_and_hbm_gate(self):
+        import builtins
+
+        builtin_names = set(dir(builtins)) | {
+            "__file__", "__name__", "__doc__", "__package__", "__spec__", "__annotations__",
+        }
+        for rel in ("tools/perf_bench.py", "tools/hbm_gate.py"):
+            path = REPO / rel
+            src = path.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(path))
+            table = symtable.symtable(src, str(path), "exec")
+            mod_bound = {
+                s.get_name()
+                for s in table.get_symbols()
+                if s.is_assigned() or s.is_imported() or s.is_namespace()
+            }
+
+            undef = []
+
+            def walk_sym(st, enc):
+                loc = set(enc)
+                for s in st.get_symbols():
+                    if s.is_assigned() or s.is_imported() or s.is_parameter() or s.is_namespace():
+                        loc.add(s.get_name())
+                for s in st.get_symbols():
+                    if s.is_referenced() and s.get_name() not in loc and s.get_name() not in builtin_names:
+                        undef.append((st.get_name(), s.get_name()))
+                for ch in st.get_children():
+                    walk_sym(ch, loc if st.get_type() != "class" else enc)
+
+            walk_sym(table, mod_bound)
+            self.assertEqual(undef, [], f"{rel} has undefined names: {undef}")
+
+            # Check no function deletes a variable captured by a nested closure.
+            deleted_free = []
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                direct_dels = set()
+                child_loads = set()
+
+                def collect_dels(stmts):
+                    for s in stmts:
+                        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                            continue
+                        if isinstance(s, ast.Delete):
+                            for t in s.targets:
+                                if isinstance(t, ast.Name):
+                                    direct_dels.add(t.id)
+                        for ch in ast.iter_child_nodes(s):
+                            if not isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                                collect_dels([ch])
+
+                collect_dels(node.body)
+                if not direct_dels:
+                    continue
+                for sub in ast.walk(node):
+                    if sub is node:
+                        continue
+                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                        params = {
+                            a.arg
+                            for a in sub.args.posonlyargs + sub.args.args + sub.args.kwonlyargs
+                        }
+                        if sub.args.vararg:
+                            params.add(sub.args.vararg.arg)
+                        if sub.args.kwarg:
+                            params.add(sub.args.kwarg.arg)
+                        for inner in ast.walk(sub):
+                            if isinstance(inner, ast.Name) and isinstance(inner.ctx, ast.Load):
+                                if inner.id not in params:
+                                    child_loads.add(inner.id)
+                bad = sorted(direct_dels & child_loads)
+                if bad:
+                    deleted_free.append((node.name, bad))
+            self.assertEqual(deleted_free, [], f"{rel} deletes closure-captured vars: {deleted_free}")
+
+    def test_perf_bench_pytorch_returns_expected_keys(self):
+        mod, torch = self.perf_tool()
+        fake_event = mock.MagicMock()
+        fake_event.elapsed_time.return_value = 10.0
+        torch.cuda.Event.return_value = fake_event
+        fake_graph = mock.MagicMock()
+        torch.cuda.CUDAGraph.return_value = fake_graph
+        fake_cm = mock.MagicMock()
+        fake_cm.__enter__.return_value = None
+        fake_cm.__exit__.return_value = False
+        torch.cuda.graph.return_value = fake_cm
+        fake_tensor = mock.MagicMock()
+        fake_tensor.grad = None
+        torch.randn.return_value = fake_tensor
+        torch.ones.return_value = fake_tensor
+        torch.full.return_value = fake_tensor
+        torch.empty_like.return_value = fake_tensor
+        torch.nn.TransformerEncoderLayer.return_value.return_value = fake_tensor
+        with mock.patch.dict(sys.modules, {"torch": torch}):
+            res = mod.bench_pytorch()
+        self.assertEqual(
+            set(res.keys()),
+            {
+                "stream_triad_gbps",
+                "fp16_gemm_tflops",
+                "fp32_gemm_tflops",
+                "eager_launch_us",
+                "cuda_graph_50ops_us",
+                "membound_ln_gelu_ms",
+                "transformer_fwdbwd_ms",
+            },
+        )
+        torch.manual_seed.assert_called_once_with(42)
+        torch.cuda.empty_cache.assert_called_once_with()
 
 
 if __name__ == "__main__":
