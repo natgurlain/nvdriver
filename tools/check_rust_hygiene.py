@@ -1402,17 +1402,30 @@ def _git_read_revision(repo_root: Path, rev: str, rel: str) -> str:
         raise RuntimeError(f"git show {spec} is not valid UTF-8: {exc}") from exc
 
 
+def _decode_nul_paths(stdout: bytes) -> set[str]:
+    return {
+        entry.decode("utf-8", errors="surrogateescape")
+        for entry in stdout.split(b"\x00")
+        if entry
+    }
+
+
 def _git_staged_paths(repo_root: Path) -> set[str]:
     stdout = _run_git(
         repo_root,
         ["ls-files", "-z", "--cached", "--", *DEFAULT_ROOTS],
         context="git ls-files",
     )
-    return {
-        entry.decode("utf-8", errors="surrogateescape")
-        for entry in stdout.split(b"\x00")
-        if entry
-    }
+    return _decode_nul_paths(stdout)
+
+
+def _git_tree_paths(repo_root: Path, rev: str) -> set[str]:
+    stdout = _run_git(
+        repo_root,
+        ["ls-tree", "-r", "-z", "--name-only", "--end-of-options", rev, "--", *DEFAULT_ROOTS],
+        context=f"git ls-tree {rev}",
+    )
+    return _decode_nul_paths(stdout)
 
 
 def _write_line(stream: TextIO, text: str) -> None:
@@ -1638,6 +1651,17 @@ def main(argv: list[str] | None = None) -> int:
                 _read_worktree,
                 lambda old_rel: _git_read_revision(repo_root, args.diff_base, old_rel),
             )
+            if explicit_set:
+                tracked = _git_staged_paths(repo_root) | _git_tree_paths(
+                    repo_root, args.diff_base
+                )
+                for rel in sorted(explicit_set):
+                    if rel in diff_map or rel in tracked or not is_production_rust_path(rel):
+                        continue
+                    src = _read_worktree(rel)
+                    if src is not None:
+                        all_findings.extend(scan_source(rel, src, rule=args.rule))
+                all_findings.sort(key=lambda f: (f.path, f.line))
         else:
             for rel in _collect_paths(repo_root, args.paths):
                 if not is_production_rust_path(rel):

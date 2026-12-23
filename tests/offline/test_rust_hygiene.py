@@ -2272,6 +2272,58 @@ class RustHygieneTests(unittest.TestCase):
             finally:
                 os.chdir(prev_cwd)
 
+    def test_diff_base_scans_explicit_untracked_production_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            src_dir = repo / "src/nvidia/src"
+            src_dir.mkdir(parents=True)
+
+            legacy = src_dir / "legacy.rs"
+            legacy.write_text(
+                "pub fn legacy(p: *const u32) -> u32 {\n"
+                "    unsafe { *p }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "src/nvidia/src/legacy.rs"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
+
+            (src_dir / "untracked_bad.rs").write_text(
+                "pub fn bad(p: *const u32) -> u32 {\n"
+                "    unsafe { *p }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (src_dir / "untracked_clean.rs").write_text(
+                "pub fn clean() -> u32 {\n"
+                "    1\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            cases = [
+                (["src/nvidia/src/untracked_bad.rs"], 1, [("src/nvidia/src/untracked_bad.rs", 2, "missing_safety_comment")]),
+                (["src/nvidia/src/untracked_clean.rs"], 0, []),
+                (["src/nvidia/src/legacy.rs"], 0, []),
+                (
+                    ["src/nvidia/src/legacy.rs", "src/nvidia/src/untracked_bad.rs"],
+                    1,
+                    [("src/nvidia/src/untracked_bad.rs", 2, "missing_safety_comment")],
+                ),
+            ]
+            for paths, expected_rc, expected_findings in cases:
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = hygiene.main(["--repo-root", str(repo), "--diff-base", "HEAD", "--json", *paths])
+                self.assertEqual(rc, expected_rc)
+                self.assertEqual(
+                    [(item["path"], item["line"], item["check"]) for item in json.loads(buf.getvalue())],
+                    expected_findings,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
