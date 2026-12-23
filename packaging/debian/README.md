@@ -26,7 +26,7 @@ checkout and any existing `debian/` directory are never modified or deleted:
 ```sh
 BUILD_DIR="$(mktemp -d)"
 mkdir -p "$BUILD_DIR/src"
-cp -a Makefile utils.mk version.mk Cargo.toml Cargo.lock rust-toolchain.toml dkms.conf src kernel-open tools "$BUILD_DIR/src/"
+cp -a Makefile utils.mk version.mk Cargo.toml Cargo.lock rust-toolchain.toml dkms.conf install.sh src kernel-open tools "$BUILD_DIR/src/"
 cp -a packaging/debian "$BUILD_DIR/src/debian"
 (cd "$BUILD_DIR/src" && dpkg-buildpackage -b -us -uc)
 ```

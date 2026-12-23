@@ -56,6 +56,16 @@ def _non_comment_lines(text: str) -> list[str]:
     ]
 
 
+def _extract_install_sh_udev_rules(install_sh_text: str) -> str:
+    match = re.search(
+        r"/etc/udev/rules\.d/70-nvdriver\.rules[^\n]*<<'EOF'\n(.*?)\nEOF",
+        install_sh_text,
+        re.DOTALL,
+    )
+    assert match is not None, "could not locate 70-nvdriver.rules heredoc in install.sh"
+    return match.group(1)
+
+
 class DebianPackagingTests(unittest.TestCase):
     def test_required_files_exist(self) -> None:
         for rel in (
@@ -64,15 +74,18 @@ class DebianPackagingTests(unittest.TestCase):
             "copyright",
             "rules",
             "source/format",
-            "70-nvdriver.rules",
             "nvdriver.conf",
             "README.md",
         ):
             self.assertTrue((DEB_DIR / rel).is_file(), f"missing packaging/debian/{rel}")
-        # Generated from root dkms.conf inside override_dh_dkms (AGENTS.md §4).
+        # Generated from root dkms.conf and install.sh during package build (AGENTS.md §4).
         self.assertFalse(
             (DEB_DIR / "nvdriver-dkms.dkms").exists(),
             "packaging/debian/nvdriver-dkms.dkms must be generated, not duplicated",
+        )
+        self.assertFalse(
+            (DEB_DIR / "70-nvdriver.rules").exists(),
+            "packaging/debian/70-nvdriver.rules must be generated from install.sh, not duplicated",
         )
 
     def test_changelog_version_matches_dkms_conf(self) -> None:
@@ -146,6 +159,8 @@ class DebianPackagingTests(unittest.TestCase):
                 rm_operands.update(tok for tok in tokens[1:] if not tok.startswith("-"))
         self.assertIn("debian/nvdriver-dkms.dkms", rm_operands)
         self.assertIn("debian/nvdriver-dkms.dkms.tmp", rm_operands)
+        self.assertIn("debian/70-nvdriver.rules", rm_operands)
+        self.assertIn("debian/70-nvdriver.rules.tmp", rm_operands)
         self.assertIn("override_dh_dkms", targets)
         dkms_recipes = targets["override_dh_dkms"]
         gen_idx = next(
@@ -221,6 +236,22 @@ class DebianPackagingTests(unittest.TestCase):
             "debian/$(PKG)/usr/lib/udev/rules.d/70-nvdriver.rules",
             install_sources,
         )
+        udev_gen_idx = next(
+            (i for i, r in enumerate(install_recipes) if "install.sh" in r and "debian/70-nvdriver.rules" in r),
+            None,
+        )
+        udev_install_idx = next(
+            (
+                i
+                for i, r in enumerate(install_recipes)
+                if r.startswith("install ") and "debian/$(PKG)/usr/lib/udev/rules.d/70-nvdriver.rules" in r
+            ),
+            None,
+        )
+        self.assertIsNotNone(udev_gen_idx, "override_dh_auto_install must generate debian/70-nvdriver.rules from install.sh")
+        self.assertIsNotNone(udev_install_idx, "override_dh_auto_install must install debian/70-nvdriver.rules")
+        assert udev_gen_idx is not None and udev_install_idx is not None
+        self.assertLess(udev_gen_idx, udev_install_idx, "70-nvdriver.rules generation must precede install")
         self.assertNotIn("dkms.conf", install_sources.get("$(SRC_DEST)/", set()))
         self.assertTrue(
             any("*.o_binary" in line and "Module.symvers" in line for line in find_delete_lines),
@@ -276,6 +307,12 @@ class DebianPackagingTests(unittest.TestCase):
         self.assertIn("mktemp -d", readme)
         self.assertNotIn("cp -a packaging/debian debian", readme)
         self.assertNotRegex(readme, r"(?m)^rm -rf debian\s*$")
+        cp_match = re.search(r'^cp -a (.+) "\$BUILD_DIR/src/"$', readme, re.MULTILINE)
+        self.assertIsNotNone(cp_match, "README.md must copy required sources into $BUILD_DIR/src/")
+        assert cp_match is not None
+        copied = set(cp_match.group(1).split())
+        self.assertIn("dkms.conf", copied)
+        self.assertIn("install.sh", copied)
 
     @unittest.skipUnless(
         shutil.which("dpkg-buildpackage") and shutil.which("dh_dkms") and shutil.which("dpkg-deb"),
@@ -296,6 +333,7 @@ class DebianPackagingTests(unittest.TestCase):
                 "Cargo.lock",
                 "rust-toolchain.toml",
                 "dkms.conf",
+                "install.sh",
                 "src",
                 "kernel-open",
                 "tools",
@@ -334,19 +372,59 @@ class DebianPackagingTests(unittest.TestCase):
                 (extract_dir / f"usr/src/nvdriver-{version}/dkms.conf").read_text(encoding="utf-8")
             )
             self.assertEqual(packaged_dkms["PACKAGE_VERSION"], f'"{version}"')
+            install_sh = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+            packaged_udev = (
+                extract_dir / "usr/lib/udev/rules.d/70-nvdriver.rules"
+            ).read_text(encoding="utf-8")
+            self.assertEqual(
+                _non_comment_lines(packaged_udev),
+                _non_comment_lines(_extract_install_sh_udev_rules(install_sh)),
+            )
 
     def test_udev_rules_match_install_sh(self) -> None:
-        install_sh = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
-        match = re.search(
-            r"/etc/udev/rules\.d/70-nvdriver\.rules[^\n]*<<'EOF'\n(.*?)\nEOF",
-            install_sh,
-            re.DOTALL,
+        rules_text = (DEB_DIR / "rules").read_text(encoding="utf-8")
+        awk_match = re.search(
+            r"^\tawk '([^']+)' install\.sh > debian/70-nvdriver\.rules\.tmp && mv debian/70-nvdriver\.rules\.tmp debian/70-nvdriver\.rules$",
+            rules_text,
+            re.MULTILINE,
         )
-        self.assertIsNotNone(match, "could not locate 70-nvdriver.rules heredoc in install.sh")
-        assert match is not None
-        expected = _non_comment_lines(match.group(1))
-        actual = _non_comment_lines((DEB_DIR / "70-nvdriver.rules").read_text(encoding="utf-8"))
-        self.assertEqual(actual, expected)
+        self.assertIsNotNone(awk_match, "could not find 70-nvdriver.rules generation command in override_dh_auto_install")
+        assert awk_match is not None
+        awk_program = awk_match.group(1).replace("$$", "$")
+
+        install_sh_path = REPO_ROOT / "install.sh"
+        install_sh = install_sh_path.read_text(encoding="utf-8")
+        expected_rules = _extract_install_sh_udev_rules(install_sh)
+
+        gen = subprocess.run(
+            ["awk", awk_program, str(install_sh_path)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn("nvdriver-dkms", gen.stdout.splitlines()[0])
+        self.assertEqual(_non_comment_lines(gen.stdout), _non_comment_lines(expected_rules))
+
+        with tempfile.TemporaryDirectory() as td:
+            bad_cases = {
+                "missing.sh": "#!/bin/sh\n",
+                "dup.sh": (
+                    "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\nA=1\nEOF\n"
+                    "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\nB=2\nEOF\n"
+                ),
+                "unterm.sh": "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\nA=1\n",
+                "empty.sh": "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\nEOF\n",
+                "double_quoted.sh": 'tee /etc/udev/rules.d/70-nvdriver.rules <<"EOF"\nA=1\nEOF\n',
+                "comments_only.sh": "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\n# just a comment\n\nEOF\n",
+            }
+            for name, content in bad_cases.items():
+                bad = Path(td) / name
+                bad.write_text(content, encoding="utf-8")
+                self.assertNotEqual(
+                    subprocess.run(["awk", awk_program, str(bad)], capture_output=True, check=False).returncode,
+                    0,
+                    f"awk recipe should reject {name}",
+                )
 
     def test_modprobe_default_does_not_blacklist_stock_nvidia(self) -> None:
         forbidden = (
