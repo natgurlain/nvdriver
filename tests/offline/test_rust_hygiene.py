@@ -13,6 +13,11 @@ import tempfile
 import unittest
 from unittest import mock
 
+try:
+    from git_isolation import isolate_git_env
+except ImportError:
+    from tests.offline.git_isolation import isolate_git_env
+
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
     "check_rust_hygiene", ROOT / "tools/check_rust_hygiene.py"
@@ -24,6 +29,9 @@ SPEC.loader.exec_module(hygiene)
 
 
 class RustHygieneTests(unittest.TestCase):
+    def setUp(self):
+        isolate_git_env(self)  # a hook-exported GIT_DIR must not redirect fixture repos
+
     def test_comments_strings_raw_strings_and_lifetimes_ignored(self):
         src = (
             "pub fn f<'a>(s: &'a str, ch: char) -> bool {\n"
@@ -1920,6 +1928,90 @@ class RustHygieneTests(unittest.TestCase):
                     [(item["path"], item["line"], item["check"]) for item in json.loads(buf.getvalue())],
                     expected,
                 )
+
+    def test_cfg_test_if_else_accepts_form_feed_and_vertical_tab(self):
+        src = (
+            "#[cfg(test)]\n"
+            "if true {}\f else\v{ a.fill(0); }\n"
+            "a.fill(1);\n"
+        )
+        findings = hygiene.scan_source("src/nvidia/src/a.rs", src, rule="banned")
+        self.assertEqual([(f.line, f.check) for f in findings], [(3, "fill")])
+
+    def test_git_repo_env_isolation_and_same_repo_index_preservation(self):
+        def init_repo(path: Path) -> None:
+            subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=path, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=path, check=True)
+            src_dir = path / "src/nvidia/src"
+            src_dir.mkdir(parents=True)
+            (src_dir / "lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=path, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=path, check=True)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            other_repo = root / "other"
+            target_repo = root / "target"
+            other_repo.mkdir()
+            target_repo.mkdir()
+            init_repo(other_repo)
+            init_repo(target_repo)
+
+            src_dir = target_repo / "src/nvidia/src"
+            (src_dir / "a.rs").write_text(
+                "pub fn bad(p: *const u32) -> u32 {\n"
+                "    unsafe { *p }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "src/nvidia/src/a.rs"], cwd=target_repo, check=True)
+
+            # Foreign GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE must not redirect --repo-root.
+            buf = io.StringIO()
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GIT_DIR": str(other_repo / ".git"),
+                    "GIT_WORK_TREE": str(other_repo),
+                    "GIT_INDEX_FILE": str(other_repo / ".git/index"),
+                },
+            ):
+                with mock.patch("sys.stdout", buf):
+                    rc = hygiene.main(["--repo-root", str(target_repo), "--staged", "--json"])
+            self.assertEqual(rc, 1)
+            self.assertEqual(
+                [(item["path"], item["line"], item["check"]) for item in json.loads(buf.getvalue())],
+                [("src/nvidia/src/a.rs", 2, "missing_safety_comment")],
+            )
+
+            # Same-repo alternate GIT_INDEX_FILE (e.g. partial commit hook) must be honored.
+            alt_index = target_repo / ".git/alt-index"
+            alt_env = dict(os.environ, GIT_INDEX_FILE=str(alt_index))
+            subprocess.run(["git", "read-tree", "HEAD"], cwd=target_repo, env=alt_env, check=True)
+            (src_dir / "alt.rs").write_text(
+                "pub fn alt(p: *const u32) -> u32 {\n"
+                "    unsafe { *p }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "src/nvidia/src/alt.rs"], cwd=target_repo, env=alt_env, check=True)
+
+            buf = io.StringIO()
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GIT_DIR": str(target_repo / ".git"),
+                    "GIT_INDEX_FILE": str(alt_index),
+                },
+            ):
+                with mock.patch("sys.stdout", buf):
+                    rc = hygiene.main(["--repo-root", str(target_repo), "--staged", "--json"])
+            self.assertEqual(rc, 1)
+            self.assertEqual(
+                [(item["path"], item["line"], item["check"]) for item in json.loads(buf.getvalue())],
+                [("src/nvidia/src/alt.rs", 2, "missing_safety_comment")],
+            )
 
 
 if __name__ == "__main__":

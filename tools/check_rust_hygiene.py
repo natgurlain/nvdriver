@@ -336,7 +336,7 @@ def _skip_rust_item_header(masked: str, idx: int) -> tuple[str, int] | None:
     i = idx
     item_keywords = {"fn", "struct", "enum", "trait", "impl", "union", "mod", "type"}
     while i < n:
-        while i < n and masked[i] in " \t\r\n":
+        while i < n and masked[i].isspace():
             i += 1
         m = _IDENT_RE.match(masked, i)
         if not m:
@@ -344,13 +344,13 @@ def _skip_rust_item_header(masked: str, idx: int) -> tuple[str, int] | None:
         tok = m.group(0)
         i = m.end()
         if tok == "pub":
-            while i < n and masked[i] in " \t\r\n":
+            while i < n and masked[i].isspace():
                 i += 1
             if i < n and masked[i] == "(":
                 i = _find_matching_delim(masked, i, "(", ")") + 1
             continue
         if tok == "extern":
-            while i < n and masked[i] in " \t\r\n":
+            while i < n and masked[i].isspace():
                 i += 1
             if i < n and masked[i] == '"':
                 close_q = masked.find('"', i + 1)
@@ -442,11 +442,11 @@ def _find_annotated_item_end(masked: str, start: int) -> int:
     n = len(masked)
     j = start
     while j < n:
-        while j < n and masked[j] in " \t\r\n":
+        while j < n and masked[j].isspace():
             j += 1
         if j < n and masked[j] == "#":
             nb = j + 1
-            while nb < n and masked[nb] in " \t\r\n":
+            while nb < n and masked[nb].isspace():
                 nb += 1
             if nb < n and masked[nb] == "[":
                 j = _find_matching_delim(masked, nb, "[", "]") + 1
@@ -521,12 +521,12 @@ def _find_annotated_item_end(masked: str, start: int) -> int:
         k += 1
     if not is_item and m_head is not None and m_head.group(0) == "if":
         p = item_end
-        while p < n and masked[p] in " \t\r\n":
+        while p < n and masked[p].isspace():
             p += 1
         m_else = _IDENT_RE.match(masked, p)
         if m_else is not None and m_else.group(0) == "else":
             q = m_else.end()
-            while q < n and masked[q] in " \t\r\n":
+            while q < n and masked[q].isspace():
                 q += 1
             if q < n and masked[q] == "{":
                 eb = _find_matching_delim(masked, q, "{", "}")
@@ -563,12 +563,12 @@ def mask_cfg_test_items(masked: str) -> str:
         if chars[i] == "#" and i + 1 < n:
             inner = False
             bracket = i + 1
-            while bracket < n and chars[bracket] in " \t\r\n":
+            while bracket < n and chars[bracket].isspace():
                 bracket += 1
             if bracket < n and chars[bracket] == "!":
                 inner = True
                 bracket += 1
-                while bracket < n and chars[bracket] in " \t\r\n":
+                while bracket < n and chars[bracket].isspace():
                     bracket += 1
             if bracket < n and chars[bracket] == "[":
                 end_attr = _find_matching_delim(masked, bracket, "[", "]")
@@ -1247,11 +1247,78 @@ def parse_git_diff_added_lines(diff_text: str) -> dict[str, set[int]]:
     }
 
 
+_GIT_REPO_LOC_VARS = frozenset({
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+    "GIT_SUPER_PREFIX",
+    "GIT_NAMESPACE",
+    "GIT_CONFIG",
+})
+
+
+def _git_repo_env(repo_root: Path) -> dict[str, str]:
+    """Return an env that pins git commands to `repo_root` without dropping same-repo index overrides."""
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_REPO_LOC_VARS}
+    raw_index = env.get("GIT_INDEX_FILE")
+    if raw_index is not None:
+        if raw_index == "":
+            env.pop("GIT_INDEX_FILE", None)
+        else:
+            keep_index = True
+            raw_git_dir = os.environ.get("GIT_DIR", "")
+            raw_work_tree = os.environ.get("GIT_WORK_TREE", "")
+            raw_common_dir = os.environ.get("GIT_COMMON_DIR", "")
+            if raw_git_dir or raw_work_tree or raw_common_dir:
+                probe_env = {k: v for k, v in env.items() if k != "GIT_INDEX_FILE"}
+                probe = subprocess.run(
+                    ["git", "rev-parse", "--git-dir", "--show-toplevel", "--git-common-dir"],
+                    cwd=repo_root,
+                    env=probe_env,
+                    capture_output=True,
+                    check=False,
+                )
+                lines = probe.stdout.decode("utf-8", errors="surrogateescape").splitlines()
+                if probe.returncode != 0 or len(lines) != 3:
+                    keep_index = False
+                else:
+                    target_git_dir = (repo_root / lines[0]).resolve()
+                    target_toplevel = (repo_root / lines[1]).resolve()
+                    target_common_dir = (repo_root / lines[2]).resolve()
+                    if (
+                        (raw_git_dir and Path(raw_git_dir).resolve() != target_git_dir)
+                        or (raw_work_tree and Path(raw_work_tree).resolve() != target_toplevel)
+                        or (raw_common_dir and Path(raw_common_dir).resolve() != target_common_dir)
+                    ):
+                        keep_index = False
+            if keep_index:
+                env["GIT_INDEX_FILE"] = os.path.abspath(raw_index)
+            else:
+                env.pop("GIT_INDEX_FILE", None)
+    return env
+
+
+def _run_git(repo_root: Path, args: list[str], *, context: str) -> bytes:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=repo_root,
+        env=_git_repo_env(repo_root),
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"{context} failed (rc={proc.returncode}): {err}")
+    return proc.stdout
+
+
 def _git_diff_changes(
     repo_root: Path, staged: bool, diff_base: str | None
 ) -> dict[str, DiffFileChange]:
-    cmd = [
-        "git",
+    args = [
         "-c",
         "core.quotePath=false",
         "-c",
@@ -1268,51 +1335,40 @@ def _git_diff_changes(
         "--dst-prefix=b/",
     ]
     if staged:
-        cmd.append("--cached")
+        args.append("--cached")
     elif diff_base is not None:
         if diff_base.startswith("-"):
             raise ValueError(f"invalid --diff-base ref: {diff_base!r}")
-        cmd.extend(["--end-of-options", diff_base])
-    cmd.extend(["--", *DEFAULT_ROOTS])
-    proc = subprocess.run(cmd, cwd=repo_root, capture_output=True, check=False)
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"git diff failed (rc={proc.returncode}): {err}")
+        args.extend(["--end-of-options", diff_base])
+    args.extend(["--", *DEFAULT_ROOTS])
+    stdout = _run_git(repo_root, args, context="git diff")
     return parse_git_diff_changes(
-        proc.stdout.decode("utf-8", errors="surrogateescape")
+        stdout.decode("utf-8", errors="surrogateescape")
     )
 
 
 def _git_read_revision(repo_root: Path, rev: str, rel: str) -> str:
     spec = f":{rel}" if rev == "" else f"{rev}:{rel}"
-    proc = subprocess.run(
-        ["git", "show", "--end-of-options", spec],
-        cwd=repo_root,
-        capture_output=True,
-        check=False,
+    stdout = _run_git(
+        repo_root,
+        ["show", "--end-of-options", spec],
+        context=f"git show {spec}",
     )
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"git show {spec} failed (rc={proc.returncode}): {err}")
     try:
-        return proc.stdout.decode("utf-8")
+        return stdout.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise RuntimeError(f"git show {spec} is not valid UTF-8: {exc}") from exc
 
 
 def _git_staged_paths(repo_root: Path) -> set[str]:
-    proc = subprocess.run(
-        ["git", "ls-files", "-z", "--cached", "--", *DEFAULT_ROOTS],
-        cwd=repo_root,
-        capture_output=True,
-        check=False,
+    stdout = _run_git(
+        repo_root,
+        ["ls-files", "-z", "--cached", "--", *DEFAULT_ROOTS],
+        context="git ls-files",
     )
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"git ls-files failed (rc={proc.returncode}): {err}")
     return {
         entry.decode("utf-8", errors="surrogateescape")
-        for entry in proc.stdout.split(b"\x00")
+        for entry in stdout.split(b"\x00")
         if entry
     }
 
