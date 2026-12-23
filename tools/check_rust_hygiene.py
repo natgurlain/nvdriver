@@ -26,6 +26,7 @@ import os
 import re
 import subprocess
 import sys
+from typing import TextIO
 
 DEFAULT_ROOTS = ("src/nvidia/src", "src/nvidia/kernel")
 
@@ -819,6 +820,15 @@ def _git_staged_paths(repo_root: Path) -> set[str]:
     }
 
 
+def _write_line(stream: TextIO, text: str) -> None:
+    try:
+        print(text, file=stream)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        safe = text.encode(encoding, errors="backslashreplace").decode(encoding)
+        print(safe, file=stream)
+
+
 def _match_staged_explicit_paths(
     repo_root: Path, explicit: list[str], index_paths: set[str]
 ) -> set[str]:
@@ -826,17 +836,26 @@ def _match_staged_explicit_paths(
     matched: set[str] = set()
     for raw in explicit:
         p = Path(raw)
-        candidate = p.resolve() if p.is_absolute() else (resolved_root / p).resolve()
-        rel = candidate.relative_to(resolved_root).as_posix()
-        rel = rel.rstrip("/")
+        base = p if p.is_absolute() else (resolved_root / raw)
+        has_trailing_sep = raw.endswith(("/", "\\"))
+        if has_trailing_sep or p.name in ("", ".", ".."):
+            candidate = base.resolve(strict=False)
+        else:
+            # Resolve parent directories so symlink/.. traversals stay POSIX-accurate
+            # while keeping the final path component's index identity (e.g. a.rs -> b.rs).
+            candidate = base.parent.resolve(strict=False) / base.name
+        rel = candidate.relative_to(resolved_root).as_posix().rstrip("/")
         if rel in ("", "."):
             hits = set(index_paths)
+        elif has_trailing_sep:
+            prefix = f"{rel}/"
+            hits = {path for path in index_paths if path.startswith(prefix)}
         else:
             prefix = f"{rel}/"
             hits = {
                 path for path in index_paths if path == rel or path.startswith(prefix)
             }
-        if not hits and not candidate.exists():
+        if not hits and not os.path.lexists(candidate):
             raise FileNotFoundError(f"explicit path not found: {raw}")
         matched.update(path for path in hits if is_production_rust_path(path))
     return matched
@@ -938,14 +957,14 @@ def main(argv: list[str] | None = None) -> int:
                 src = file_path.read_text(encoding="utf-8")
                 all_findings.extend(scan_source(rel, src, rule=args.rule))
     except (OSError, UnicodeError, RuntimeError, ValueError) as exc:
-        print(f"check_rust_hygiene: {exc}", file=sys.stderr)
+        _write_line(sys.stderr, f"check_rust_hygiene: {exc}")
         return 2
 
     if args.json:
         print(json.dumps([asdict(f) for f in all_findings], indent=2))
     else:
         for f in all_findings:
-            print(f"{f.path}:{f.line}: [{f.rule}:{f.check}] {f.message}")
+            _write_line(sys.stdout, f"{f.path}:{f.line}: [{f.rule}:{f.check}] {f.message}")
     return 1 if all_findings else 0
 
 

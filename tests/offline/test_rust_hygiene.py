@@ -540,6 +540,79 @@ class RustHygieneTests(unittest.TestCase):
                 hygiene.main(["--repo-root", str(repo), "--staged", "../outside.rs"]), 2
             )
 
+    def test_staged_symlink_preserves_index_identity(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            bad = repo / "src/nvidia/src/a.rs"
+            clean = repo / "src/nvidia/src/b.rs"
+            bad.parent.mkdir(parents=True)
+            bad.write_text("pub fn bad(p: *const u32) -> u32 { unsafe { *p } }\n", encoding="utf-8")
+            clean.write_text("pub fn ok() {}\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+
+            # Replace worktree a.rs with a symlink to clean b.rs; --staged must still check indexed a.rs.
+            bad.unlink()
+            bad.symlink_to(clean)
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(repo), "--staged", "src/nvidia/src/a.rs"]), 1
+            )
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(repo), "--staged", str(bad)]), 1
+            )
+
+            # Symlinked repo_root alias works for absolute staged paths.
+            link_root = Path(td) / "repo_link"
+            link_root.symlink_to(repo)
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(link_root), "--staged", str(link_root / "src/nvidia/src/a.rs")]),
+                1,
+            )
+
+            # Symlink directory followed by `..` resolves parent rather than collapsing lexically.
+            outside_sub = Path(td) / "outside/sub"
+            outside_sub.mkdir(parents=True)
+            dir_link = repo / "src/nvidia/src/link"
+            dir_link.symlink_to(outside_sub)
+            self.assertEqual(
+                hygiene.main(["--repo-root", str(repo), "--staged", "src/nvidia/src/link/../a.rs"]),
+                2,
+            )
+
+    def test_non_ascii_filename_under_ascii_stdout(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            target = repo / "src/nvidia/src/café.rs"
+            target.parent.mkdir(parents=True)
+            target.write_text("pub fn bad(p: *const u32) -> u32 { unsafe { *p } }\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+
+            env = dict(os.environ)
+            env["LC_ALL"] = "C"
+            env["PYTHONIOENCODING"] = "ascii"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools/check_rust_hygiene.py"),
+                    "--repo-root",
+                    str(repo),
+                    "--staged",
+                ],
+                env=env,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr.decode("utf-8", errors="replace"))
+            self.assertEqual(proc.stderr, b"")
+            self.assertIn(b"caf\\xe9.rs", proc.stdout)
+            self.assertIn(b"missing_safety_comment", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
