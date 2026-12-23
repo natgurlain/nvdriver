@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: MIT
 """Read-only installation diagnostics; no driver loading, sudo or system writes."""
 import argparse
-import fnmatch
 import json
 import os
 from pathlib import Path
@@ -10,6 +9,7 @@ import platform
 import re
 import shutil
 import stat
+import warnings
 
 EFI_GLOBAL = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
 KERNEL_FLAGS = (
@@ -216,8 +216,15 @@ def _read_policy_file(path):
     return "readable", data
 
 
-def _iter_modprobe_logical_lines(data):
-    """Apply kmod-style backslash escaping and line continuations before skipping comments."""
+def _parse_modprobe_logical_lines(data):
+    """Apply kmod-style backslash escaping and line continuations before skipping comments.
+
+    Returns `(lines, ambiguous_eof_line)`. A lone trailing backslash at EOF is
+    version-dependent across kmod releases (v33 keeps it; v34.2 drops it), so a
+    non-comment trailing line is returned separately as `ambiguous_eof_line`.
+    """
+    lines = []
+    ambiguous_eof_line = None
     buf = []
     i = 0
     n = len(data)
@@ -232,14 +239,17 @@ def _iter_modprobe_logical_lines(data):
                 buf.append(nxt)
                 i += 2
                 continue
-            buf.append("\\")
+            trailing = "".join(buf).strip()
+            if trailing and not trailing.startswith("#"):
+                ambiguous_eof_line = trailing
+                buf.clear()
             i += 1
             continue
         if ch == "\n":
             stripped = "".join(buf).strip()
             buf.clear()
             if stripped and not stripped.startswith("#"):
-                yield stripped
+                lines.append(stripped)
             i += 1
             continue
         buf.append(ch)
@@ -247,7 +257,79 @@ def _iter_modprobe_logical_lines(data):
     if buf:
         stripped = "".join(buf).strip()
         if stripped and not stripped.startswith("#"):
-            yield stripped
+            lines.append(stripped)
+    return lines, ambiguous_eof_line
+
+
+def _iter_modprobe_logical_lines(data):
+    lines, _ = _parse_modprobe_logical_lines(data)
+    yield from lines
+
+
+def _match_kmod_install_pattern(pattern, target="nvidia"):
+    """Match an install-directive pattern against `target` using kmod/libc fnmatch semantics.
+
+    Returns `"match"`, `"no_match"`, or `"unverified"` for unsupported syntax.
+    """
+    if not any(ch in pattern for ch in ("*", "?", "[", "\\")):
+        return "match" if pattern.replace("-", "_") == target else "no_match"
+    if "\\" in pattern:
+        return "unverified"
+    parts = [r"\A"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "-":
+            parts.append("_")
+            i += 1
+        elif ch == "*":
+            if parts[-1] != ".*":
+                parts.append(".*")
+            i += 1
+        elif ch == "?":
+            parts.append(".")
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j >= n:
+                return "unverified"
+            neg = False
+            if pattern[j] in ("!", "^"):
+                neg = True
+                j += 1
+            if j >= n:
+                return "unverified"
+            cls_chars = []
+            first = True
+            while j < n:
+                c = pattern[j]
+                if c == "]" and not first:
+                    break
+                if c == "[" and j + 1 < n and pattern[j + 1] in (":", ".", "="):
+                    return "unverified"
+                if c in ("\\", "^", "[", "]"):
+                    cls_chars.append("\\" + c)
+                else:
+                    cls_chars.append(c)
+                first = False
+                j += 1
+            if j >= n or pattern[j] != "]":
+                return "unverified"
+            prefix = "^" if neg else ""
+            parts.append(f"[{prefix}{''.join(cls_chars)}]")
+            i = j + 1
+        else:
+            parts.append(re.escape(ch))
+            i += 1
+    parts.append(r"\Z")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            compiled = re.compile("".join(parts), re.DOTALL)
+    except re.error:
+        return "unverified"
+    return "match" if compiled.fullmatch(target) else "no_match"
 
 
 def _parse_modprobe_file_with_first_install(path):
@@ -255,34 +337,51 @@ def _parse_modprobe_file_with_first_install(path):
     has_blacklist = False
     has_blocking_install = False
     has_unverified_install = False
+    has_ambiguous_eof = False
     first_install = None
     has_options = False
     if state == "readable":
-        for line in _iter_modprobe_logical_lines(data):
+        lines, ambiguous_eof_line = _parse_modprobe_logical_lines(data)
+        has_ambiguous_eof = ambiguous_eof_line is not None
+        for line in lines:
             parts = line.split()
             if len(parts) >= 2:
                 mod = parts[1].replace("-", "_")
                 if parts[0] == "blacklist" and mod == "nvidia":
                     has_blacklist = True
-                elif parts[0] == "install" and len(parts) >= 3 and fnmatch.fnmatchcase("nvidia", mod):
-                    cmd = parts[2:]
-                    if len(cmd) == 1 and cmd[0] in (
-                        "/bin/false", "/usr/bin/false", "/bin/true", "/usr/bin/true"
-                    ):
-                        has_blocking_install = True
-                        if first_install is None:
-                            first_install = "blocking"
-                    else:
+                elif parts[0] == "install" and len(parts) >= 3:
+                    match_state = _match_kmod_install_pattern(parts[1], "nvidia")
+                    if match_state == "unverified":
                         has_unverified_install = True
                         if first_install is None:
                             first_install = "unverified"
+                    elif match_state == "match":
+                        cmd = parts[2:]
+                        if len(cmd) == 1 and cmd[0] in (
+                            "/bin/false", "/usr/bin/false", "/bin/true", "/usr/bin/true"
+                        ):
+                            has_blocking_install = True
+                            if first_install is None:
+                                first_install = "blocking"
+                        else:
+                            has_unverified_install = True
+                            if first_install is None:
+                                first_install = "unverified"
                 elif parts[0] == "options" and mod == "nvidia_rs":
                     has_options = True
+        if ambiguous_eof_line is not None:
+            parts = ambiguous_eof_line.split()
+            if (len(parts) >= 3 and parts[0] == "install"
+                    and _match_kmod_install_pattern(parts[1], "nvidia") != "no_match"):
+                has_unverified_install = True
+                if first_install is None:
+                    first_install = "unverified"
     return {
         "state": state,
         "has_blacklist_nvidia": has_blacklist,
         "has_blocking_install_override": has_blocking_install,
         "has_unverified_install_override": has_unverified_install,
+        "has_ambiguous_eof_escape": has_ambiguous_eof,
         "blacklists_stock_nvidia": has_blacklist or has_blocking_install,
         "has_nvidia_rs_options": has_options,
     }, first_install
@@ -339,6 +438,8 @@ def boot_policy(etc_root, policy_roots=None):
     nv_bl = False
     ext_bl = False
     has_blacklist = False
+    has_ambiguous_eof = False
+    nvdriver_ambiguous_eof = False
     effective_install = None
     auto = False
     opts = False
@@ -376,6 +477,10 @@ def boot_policy(etc_root, policy_roots=None):
                 ext_bl = True
         if parsed["has_nvidia_rs_options"]:
             opts = True
+        if parsed["has_ambiguous_eof_escape"]:
+            has_ambiguous_eof = True
+            if label == "etc" and name == "nvdriver.conf":
+                nvdriver_ambiguous_eof = True
         if effective_install is None and first_install is not None:
             effective_install = (label, name, first_install)
 
@@ -395,9 +500,9 @@ def boot_policy(etc_root, policy_roots=None):
             auto = True
 
     bad_dir = any(s not in ("visible", "missing") for s in dir_states.values())
-    bad_file = any(e["state"] not in ("readable", "missing") for e in files.values())
-    half_applied = not (bad_dir or bad_file) and auto != nv_bl
-    if bad_dir or bad_file or has_unverified_install:
+    bad_file = any(e["state"] != "readable" for e in files.values())
+    half_applied = not (bad_dir or bad_file or nvdriver_ambiguous_eof) and auto != nv_bl
+    if bad_dir or bad_file or has_unverified_install or has_ambiguous_eof:
         mode = "unverified"
     elif half_applied:
         mode = "half_applied"
@@ -415,6 +520,7 @@ def boot_policy(etc_root, policy_roots=None):
         "has_blacklist_nvidia": has_blacklist,
         "has_blocking_install_override": has_blocking_install,
         "has_unverified_install_override": has_unverified_install,
+        "has_ambiguous_eof_escape": has_ambiguous_eof,
         "blacklists_stock_nvidia": nv_bl or ext_bl,
         "autoloads_nvidia_rs": auto,
         "has_nvidia_rs_options": opts,
@@ -653,6 +759,11 @@ def collect(release, output, sys_root=Path("/sys"),
     policy = boot_policy(etc_root, policy_roots=policy_roots)
     if policy["unreadable"]:
         warnings.append("Boot/modprobe policy could not be completely read; conflict check is unverified")
+    if policy["has_ambiguous_eof_escape"]:
+        warnings.append(
+            "Modprobe policy contains version-dependent trailing backslash at EOF; "
+            "conflict check is unverified"
+        )
     if policy["half_applied"]:
         warnings.append(
             "Effective modprobe.d/nvdriver.conf and modules-load.d configuration "

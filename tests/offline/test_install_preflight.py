@@ -633,11 +633,44 @@ class PreflightTest(unittest.TestCase):
         self.assertTrue(res["boot_policy"]["blacklists_stock_nvidia"])
         self.assertTrue(res["boot_policy"]["has_nvidia_rs_options"])
 
-        # Trailing lone backslash at EOF is preserved as part of the token (kmod freadline_wrapped),
-        # unlike backslash followed by LF which is a line continuation.
+        # Trailing lone backslash at EOF is version-dependent across kmod releases
+        # (v33 keeps the escape byte; v34.2 drops it), so flag it as unverified.
         self.put(self.etc, "modprobe.d/10-esc.conf", "blacklist nvidia\\")
         res = self.report()
-        self.assertFalse(res["boot_policy"]["has_blacklist_nvidia"])
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertTrue(res["boot_policy"]["has_ambiguous_eof_escape"])
+        self.assertTrue(any("trailing backslash at EOF" in w for w in res["warnings"]))
+
+        # Trailing lone backslash on a comment line at EOF is not ambiguous.
+        self.put(self.etc, "modprobe.d/10-esc.conf", "# comment\\")
+        self.assertFalse(self.report()["boot_policy"]["has_ambiguous_eof_escape"])
+
+        # Ambiguous install hook at EOF shadows a later blocking install hook as unverified.
+        self.put(self.etc, "modprobe.d/10-esc.conf", "install nvidia /sbin/modprobe --ignore-install nvidia\\")
+        self.put(self.etc, "modprobe.d/90-block.conf", "install nvidia /bin/false\n")
+        res = self.report()
+        self.assertTrue(res["boot_policy"]["has_ambiguous_eof_escape"])
+        self.assertTrue(res["boot_policy"]["has_unverified_install_override"])
+        self.assertFalse(res["boot_policy"]["has_blocking_install_override"])
+        self.assertFalse(res["boot_policy"]["blacklists_stock_nvidia"])
+        (self.etc / "modprobe.d/10-esc.conf").unlink()
+        (self.etc / "modprobe.d/90-block.conf").unlink()
+
+        # Ambiguous etc/modprobe.d/nvdriver.conf suppresses misleading half_applied warning.
+        self.put(self.etc, "modprobe.d/nvdriver.conf", "blacklist nvidia\\")
+        self.put(self.etc, "modules-load.d/nvdriver.conf", "nvidia_rs\n")
+        res = self.report()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertFalse(res["boot_policy"]["half_applied"])
+        self.assertTrue(res["boot_policy"]["has_ambiguous_eof_escape"])
+        (self.etc / "modprobe.d/nvdriver.conf").unlink()
+        (self.etc / "modules-load.d/nvdriver.conf").unlink()
+
+        # Repeated wildcards match cleanly without backtracking.
+        self.assertEqual(
+            preflight._match_kmod_install_pattern("*" * 30 + "x", "nvidia"),
+            "no_match",
+        )
 
         # Raw CRLF matches kmod freadline_wrapped: backslash before \r escapes \r,
         # so it does NOT continue the line onto the next physical line.
@@ -659,9 +692,13 @@ class PreflightTest(unittest.TestCase):
         self.put(self.etc, "modprobe.d/10-esc.conf", "options nvidia_rs a=\\\\\\\nblacklist nvidia\n")
         self.assertFalse(self.report()["boot_policy"]["has_blacklist_nvidia"])
         self.put(self.etc, "modprobe.d/10-esc.conf", r"blacklist nvidia\\" )
-        self.assertFalse(self.report()["boot_policy"]["has_blacklist_nvidia"])
+        res = self.report()
+        self.assertFalse(res["boot_policy"]["has_blacklist_nvidia"])
+        self.assertFalse(res["boot_policy"]["has_ambiguous_eof_escape"])
         self.put(self.etc, "modprobe.d/10-esc.conf", "blacklist nvidia\\\n")
-        self.assertTrue(self.report()["boot_policy"]["has_blacklist_nvidia"])
+        res = self.report()
+        self.assertTrue(res["boot_policy"]["has_blacklist_nvidia"])
+        self.assertFalse(res["boot_policy"]["has_ambiguous_eof_escape"])
 
     def test_boot_policy_multi_root_precedence_and_masking(self):
         run_root = self.root / "run"
@@ -871,6 +908,50 @@ class PreflightTest(unittest.TestCase):
         res = collect_roots()
         self.assertEqual(res["boot_policy"]["mode"], "stock_blacklisted_external")
         self.assertFalse(res["boot_policy"]["half_applied"])
+
+        # Bracket ranges, negated classes (both ! and ^), and unsupported glob syntax.
+        (usr_lib_root / "modprobe.d/nvdriver.conf").unlink()
+        for pat in ("nvid[a-z]a", "[m-o]vidia", "nvid[^z]a"):
+            self.put(self.etc, "modprobe.d/10-bracket.conf", f"install {pat} /bin/false\n")
+            res = collect_roots()
+            self.assertTrue(res["boot_policy"]["has_blocking_install_override"], pat)
+        for pat in ("nvid[^i]a", "nvid[!i]a"):
+            self.put(self.etc, "modprobe.d/10-bracket.conf", f"install {pat} /bin/false\n")
+            res = collect_roots()
+            self.assertFalse(res["boot_policy"]["has_blocking_install_override"], pat)
+            self.assertEqual(res["boot_policy"]["mode"], "unconfigured", pat)
+        for pat in ("nvid[[:alpha:]]a", "nvid[a"):
+            self.put(self.etc, "modprobe.d/10-bracket.conf", f"install {pat} /bin/false\n")
+            res = collect_roots()
+            self.assertTrue(res["boot_policy"]["has_unverified_install_override"], pat)
+            self.assertFalse(res["boot_policy"]["has_blocking_install_override"], pat)
+            self.assertEqual(res["boot_policy"]["mode"], "unverified", pat)
+
+        # Cross-root global filename ordering: usr/lib/00-vendor.conf precedes etc/90-local.conf.
+        (self.etc / "modprobe.d/10-bracket.conf").unlink()
+        self.put(usr_lib_root, "modprobe.d/00-vendor.conf", "install nvidia /sbin/modprobe --ignore-install nvidia\n")
+        self.put(self.etc, "modprobe.d/90-local.conf", "install nvidia /bin/false\n")
+        res = collect_roots()
+        self.assertTrue(res["boot_policy"]["has_unverified_install_override"])
+        self.assertFalse(res["boot_policy"]["has_blocking_install_override"])
+        self.assertFalse(res["boot_policy"]["blacklists_stock_nvidia"])
+
+        # Vanished file between directory enumeration and open forces unverified.
+        (usr_lib_root / "modprobe.d/00-vendor.conf").unlink()
+        (self.etc / "modprobe.d/90-local.conf").unlink()
+        vanishing = self.put(self.etc, "modprobe.d/50-vanish.conf", "# masked\n")
+        original_open = Path.open
+
+        def open_vanish(self_path, *args, **kwargs):
+            if self_path == vanishing:
+                raise FileNotFoundError("vanished")
+            return original_open(self_path, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", open_vanish):
+            res = collect_roots()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertTrue(res["boot_policy"]["unreadable"])
+        self.assertEqual(res["boot_policy"]["files"]["etc/modprobe.d/50-vanish.conf"]["state"], "missing")
 
     def test_summary_cli_output(self):
         self.prepared()
