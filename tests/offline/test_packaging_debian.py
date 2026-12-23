@@ -110,44 +110,101 @@ class DebianPackagingTests(unittest.TestCase):
         rules_path = DEB_DIR / "rules"
         self.assertTrue(os.access(rules_path, os.X_OK), "packaging/debian/rules must be executable")
         text = rules_path.read_text(encoding="utf-8")
-        in_recipe = False
+        targets: dict[str, list[str]] = {}
+        current_target: str | None = None
         for lineno, line in enumerate(text.splitlines(), start=1):
             if not line.strip() or line.lstrip().startswith("#") or line.startswith("include "):
                 continue
             if re.match(r"^[A-Za-z0-9_.%-]+\s*:=", line):
-                in_recipe = False
+                current_target = None
                 continue
-            if re.match(r"^[A-Za-z0-9_.%-]+:", line):
-                in_recipe = True
+            target_match = re.match(r"^([A-Za-z0-9_.%-]+):", line)
+            if target_match:
+                current_target = target_match.group(1)
+                targets.setdefault(current_target, [])
                 continue
-            if in_recipe:
+            if current_target is not None:
                 self.assertTrue(
                     line.startswith("\t"),
                     f"packaging/debian/rules:{lineno} recipe line must start with a tab: {line!r}",
                 )
-        for token in (
-            "Makefile",
-            "utils.mk",
-            "version.mk",
-            "Cargo.toml",
-            "Cargo.lock",
-            "rust-toolchain.toml",
-            "src",
-            "kernel-open",
-            "tools/check_kernel_module.py",
-            "tools/check_uvm_symbol_conformance.py",
-            "tools/check_modeset_symbol_conformance.py",
-            "tools/timer-timeout-build-product.py",
-            "tools/prepare_kernel_archive.py",
-            "tools/bridge_modversions.py",
-            "tools/stock_abi.py",
-            "$(SRC_DEST)/reports",
-            "usr/lib/udev/rules.d/70-nvdriver.rules",
-            "*.o_binary",
-            "Module.symvers",
-        ):
-            self.assertIn(token, text)
-        self.assertNotIn("dkms.conf", text.split("override_dh_auto_install:", 1)[1].split("override_dh_dkms:", 1)[0])
+                targets[current_target].append(line.strip())
+
+        self.assertIn("override_dh_auto_clean", targets)
+        for recipe in targets["override_dh_auto_clean"]:
+            self.assertNotIn("make", recipe.split())
+            self.assertNotIn("$(MAKE)", recipe)
+            self.assertNotIn("dh_auto_clean", recipe)
+
+        install_recipes = targets["override_dh_auto_install"]
+        cp_sources: set[str] = set()
+        install_sources: dict[str, set[str]] = {}
+        find_delete_lines: list[str] = []
+        created_dirs: set[str] = set()
+        for recipe in install_recipes:
+            tokens = recipe.split()
+            if tokens[:2] == ["cp", "-a"]:
+                cp_sources.update(tokens[2:-1])
+            elif tokens[0] == "install":
+                # Drop flags and their option arguments (e.g., -m 0644, -d, -D).
+                operands: list[str] = []
+                i = 1
+                is_dir_create = False
+                while i < len(tokens):
+                    if tokens[i] == "-m":
+                        i += 2
+                        continue
+                    if tokens[i] == "-d":
+                        is_dir_create = True
+                        i += 1
+                        continue
+                    if tokens[i] == "-D":
+                        i += 1
+                        continue
+                    operands.append(tokens[i])
+                    i += 1
+                if is_dir_create:
+                    created_dirs.update(operands)
+                elif len(operands) >= 2:
+                    dest = operands[-1]
+                    install_sources.setdefault(dest, set()).update(operands[:-1])
+            elif tokens[0] == "find" and "-delete" in tokens:
+                find_delete_lines.append(recipe)
+
+        self.assertEqual(cp_sources, {"src", "kernel-open"})
+        self.assertIn("$(SRC_DEST)/reports", created_dirs)
+        self.assertEqual(
+            install_sources["$(SRC_DEST)/"],
+            {
+                "Makefile",
+                "utils.mk",
+                "version.mk",
+                "Cargo.toml",
+                "Cargo.lock",
+                "rust-toolchain.toml",
+            },
+        )
+        self.assertEqual(
+            install_sources["$(SRC_DEST)/tools/"],
+            {
+                "tools/check_kernel_module.py",
+                "tools/check_uvm_symbol_conformance.py",
+                "tools/check_modeset_symbol_conformance.py",
+                "tools/timer-timeout-build-product.py",
+                "tools/prepare_kernel_archive.py",
+                "tools/bridge_modversions.py",
+                "tools/stock_abi.py",
+            },
+        )
+        self.assertIn(
+            "debian/$(PKG)/usr/lib/udev/rules.d/70-nvdriver.rules",
+            install_sources,
+        )
+        self.assertNotIn("dkms.conf", install_sources.get("$(SRC_DEST)/", set()))
+        self.assertTrue(
+            any("*.o_binary" in line and "Module.symvers" in line for line in find_delete_lines),
+            f"find -delete command must prune *.o_binary and Module.symvers: {find_delete_lines!r}",
+        )
 
     def test_dkms_config_matches_root_dkms_conf(self) -> None:
         root_dkms = _parse_kv_file((REPO_ROOT / "dkms.conf").read_text(encoding="utf-8"))
@@ -173,12 +230,26 @@ class DebianPackagingTests(unittest.TestCase):
         self.assertEqual(actual, expected)
 
     def test_modprobe_default_does_not_blacklist_stock_nvidia(self) -> None:
+        forbidden = (
+            re.compile(r"^(?:blacklist|install|alias)\s+nvidia"),
+            re.compile(r"^alias\s+char-major-195\b"),
+        )
         lines = _non_comment_lines((DEB_DIR / "nvdriver.conf").read_text(encoding="utf-8"))
         for line in lines:
-            self.assertNotRegex(line, r"^blacklist\s+nvidia\b")
-            self.assertNotRegex(line, r"^install\s+nvidia\b")
+            for pattern in forbidden:
+                self.assertNotRegex(line, pattern)
             self.assertNotIn("uvm_sysfs_compat=1", line)
         self.assertTrue(any(line.startswith("options nvidia_rs ") for line in lines))
+
+        # Guard regexes must catch sibling modules and alias redirects without rejecting softdep.
+        for bad in (
+            "blacklist nvidia_uvm",
+            "install nvidia_drm /bin/false",
+            "alias nvidia nvidia_rs",
+            "alias char-major-195-* nvidia_rs",
+        ):
+            self.assertTrue(any(p.search(bad) for p in forbidden), f"guard missed {bad!r}")
+        self.assertFalse(any(p.search("softdep nvidia_rs pre: video") for p in forbidden))
 
     def test_copyright_contains_mit_license(self) -> None:
         text = (DEB_DIR / "copyright").read_text(encoding="utf-8")

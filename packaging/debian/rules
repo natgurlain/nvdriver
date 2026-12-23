@@ -7,6 +7,10 @@ SRC_DEST := debian/$(PKG)/usr/src/nvdriver-$(DEB_VERSION_UPSTREAM)
 %:
 	dh $@
 
+override_dh_auto_clean:
+	# DKMS manages per-kernel builds and cleaning; avoid invoking upstream
+	# make clean, which requires host kernel headers.
+
 override_dh_auto_build:
 	# DKMS compiles modules against each target kernel at install time.
 

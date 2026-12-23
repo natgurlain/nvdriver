@@ -8,7 +8,14 @@ Builds a local DKMS `.deb` package for `nvidia_rs`, `nvidia_rs_modeset`,
 - Debian/Ubuntu packaging tools: `sudo apt install debhelper dh-dkms dpkg-dev`
 - Kernel headers matching your target kernel: `sudo apt install linux-headers-$(uname -r)`
 - The pinned Rust toolchain declared in `rust-toolchain.toml` (with the
-  `x86_64-unknown-none` or `aarch64-unknown-none` target installed)
+  `x86_64-unknown-none` or `aarch64-unknown-none` target installed, plus
+  `rust-src` on `arm64`) **available in `root`'s DKMS build environment**
+  (system-wide `PATH` or `/root/.cargo` / `/root/.rustup`), because DKMS runs
+  as `root` during `dpkg -i` and kernel-upgrade autoinstall.
+- GPU firmware provisioned separately (`nvdriver-dkms` ships kernel modules
+  only): GSP blobs under `/lib/firmware/nvidia/` (e.g. `gsp_*.bin`) or
+  extracted pre-GSP packs under `/lib/firmware/nvidia-rs/` (see
+  [docs/INSTALL.md](../../docs/INSTALL.md)).
 - Matching NVIDIA userspace libraries (`libcuda.so`, `nvidia-smi`, etc.)
 
 ## Build a local `.deb`
@@ -45,6 +52,20 @@ rm -rf debian
 - If UEFI Secure Boot is enabled, configure DKMS MOK signing in
   `/etc/dkms/framework.conf` (and enroll the key via `mokutil --import`) before
   loading the built modules. See [docs/INSTALL.md](../../docs/INSTALL.md).
+
+## Migrating from `./install.sh` (do not mix install methods)
+
+- Do **not** mix `./install.sh` / `./uninstall.sh` with `nvdriver-dkms`: both
+  write modules to `/lib/modules/<ver>/updates/nvdriver` and manage
+  `/etc/modprobe.d/nvdriver.conf`.
+- If this host was previously installed with `./install.sh` (especially with
+  `AUTOLOAD=1`), run `./uninstall.sh` first **and** rebuild the initramfs
+  (`sudo update-initramfs -u`) if your distribution embeds `modprobe.d` in the
+  initramfs, before installing `nvdriver-dkms`, so stale autoload entries,
+  initramfs blacklists, or shadowing `/etc/udev/rules.d/70-nvdriver.rules`
+  files cannot interfere.
+- Remove a DKMS package install with `sudo apt remove nvdriver-dkms`, not
+  `./uninstall.sh`.
 
 ## Uninstall
 
