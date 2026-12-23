@@ -535,15 +535,15 @@ class PreflightTest(unittest.TestCase):
 
     def test_boot_policy_permission_error_is_inaccessible(self):
         path = self.put(self.etc, "modprobe.d/nvdriver.conf", "options nvidia_rs runtime_engines=1\n")
-        original = Path.read_text
-        def read_text(self_path, *args, **kwargs):
+        original = Path.open
+        def open_deny(self_path, *args, **kwargs):
             if self_path == path:
                 raise PermissionError("denied")
             return original(self_path, *args, **kwargs)
-        with mock.patch.object(Path, "read_text", read_text):
+        with mock.patch.object(Path, "open", open_deny):
             res = self.report()
         self.assertEqual(res["boot_policy"]["mode"], "unverified")
-        self.assertEqual(res["boot_policy"]["files"]["modprobe.d/nvdriver.conf"]["state"], "inaccessible")
+        self.assertEqual(res["boot_policy"]["files"]["etc/modprobe.d/nvdriver.conf"]["state"], "inaccessible")
         self.assertTrue(any("conflict check is unverified" in w for w in res["warnings"]))
 
     def test_boot_policy_continuations_unverified_install_and_option_accumulation(self):
@@ -608,6 +608,186 @@ class PreflightTest(unittest.TestCase):
         self.assertTrue(res["boot_policy"]["half_applied"])
         self.assertTrue(any("half-applied" in w for w in res["warnings"]))
         self.assertTrue(any("Unverified install override for nvidia" in w for w in res["warnings"]))
+
+    def test_boot_policy_kmod_escaping(self):
+        # Single backslash inside directive token is unescaped by kmod.
+        self.put(self.etc, "modprobe.d/10-esc.conf", r"blacklist n\vidia" + "\n")
+        res = self.report()
+        self.assertTrue(res["boot_policy"]["has_blacklist_nvidia"])
+        self.assertTrue(res["boot_policy"]["blacklists_stock_nvidia"])
+
+        # Escaped double backslash produces a literal backslash, not "nvidia".
+        self.put(self.etc, "modprobe.d/10-esc.conf", r"blacklist n\\vidia" + "\n")
+        res = self.report()
+        self.assertFalse(res["boot_policy"]["has_blacklist_nvidia"])
+        self.assertFalse(res["boot_policy"]["blacklists_stock_nvidia"])
+
+        # Escaping applies to install and options tokens as well.
+        self.put(
+            self.etc,
+            "modprobe.d/10-esc.conf",
+            r"install n\vidia /bin/fal\se" + "\n" + r"options nvidia\_rs foo=1" + "\n",
+        )
+        res = self.report()
+        self.assertTrue(res["boot_policy"]["has_blocking_install_override"])
+        self.assertTrue(res["boot_policy"]["blacklists_stock_nvidia"])
+        self.assertTrue(res["boot_policy"]["has_nvidia_rs_options"])
+
+        # Trailing lone backslash at EOF is dropped without breaking the directive.
+        self.put(self.etc, "modprobe.d/10-esc.conf", "blacklist nvidia\\")
+        res = self.report()
+        self.assertTrue(res["boot_policy"]["has_blacklist_nvidia"])
+
+        # Raw CRLF matches kmod freadline_wrapped: backslash before \r escapes \r,
+        # so it does NOT continue the line onto the next physical line.
+        self.put(self.etc, "modprobe.d/10-esc.conf", b"# comment \\\r\nblacklist nvidia\n")
+        res = self.report()
+        self.assertTrue(res["boot_policy"]["has_blacklist_nvidia"])
+        self.put(self.etc, "modprobe.d/10-esc.conf", b"options nvidia_rs a=1\\\r\nblacklist nvidia\n")
+        res = self.report()
+        self.assertTrue(res["boot_policy"]["has_blacklist_nvidia"])
+        self.assertTrue(res["boot_policy"]["has_nvidia_rs_options"])
+
+        # Escaped '#' becomes a literal comment; triple backslash continues;
+        # trailing even backslash pair at EOF keeps a literal backslash (no match);
+        # continuation directly before EOF still yields the directive.
+        self.put(self.etc, "modprobe.d/10-esc.conf", r"\#blacklist nvidia" + "\n")
+        self.assertFalse(self.report()["boot_policy"]["has_blacklist_nvidia"])
+        self.put(self.etc, "modprobe.d/10-esc.conf", "blacklist \\\n  nvidia\n")
+        self.assertTrue(self.report()["boot_policy"]["has_blacklist_nvidia"])
+        self.put(self.etc, "modprobe.d/10-esc.conf", "options nvidia_rs a=\\\\\\\nblacklist nvidia\n")
+        self.assertFalse(self.report()["boot_policy"]["has_blacklist_nvidia"])
+        self.put(self.etc, "modprobe.d/10-esc.conf", r"blacklist nvidia\\" )
+        self.assertFalse(self.report()["boot_policy"]["has_blacklist_nvidia"])
+        self.put(self.etc, "modprobe.d/10-esc.conf", "blacklist nvidia\\\n")
+        self.assertTrue(self.report()["boot_policy"]["has_blacklist_nvidia"])
+
+    def test_boot_policy_multi_root_precedence_and_masking(self):
+        run_root = self.root / "run"
+        usr_lib_root = self.root / "usr_lib"
+        roots = [("etc", self.etc), ("run", run_root), ("usr/lib", usr_lib_root)]
+
+        def collect_roots():
+            return preflight.collect(
+                "6.12-test",
+                self.build,
+                self.sys,
+                self.fw,
+                lambda _: "/fake/tool",
+                self.etc,
+                policy_roots=roots,
+            )
+
+        # Synthetic etc_root without policy_roots stays scoped to etc only.
+        default_res = self.report()
+        self.assertEqual(default_res["boot_policy"]["search_roots"], ["etc"])
+        self.assertEqual(
+            set(default_res["boot_policy"]["directories"].keys()),
+            {"etc/modprobe.d", "etc/modules-load.d"},
+        )
+
+        # Vendor blacklist in usr/lib is detected with all configured roots reported.
+        self.put(usr_lib_root, "modprobe.d/50-vendor.conf", "blacklist nvidia\n")
+        res = collect_roots()
+        policy = res["boot_policy"]
+        self.assertEqual(policy["search_roots"], ["etc", "run", "usr/lib"])
+        self.assertEqual(policy["directories"]["usr/lib/modprobe.d"], "visible")
+        self.assertEqual(policy["directories"]["run/modprobe.d"], "missing")
+        self.assertEqual(policy["mode"], "stock_blacklisted_external")
+        self.assertTrue(policy["blacklists_stock_nvidia"])
+        self.assertIn("usr/lib/modprobe.d/50-vendor.conf", policy["files"])
+        self.assertTrue(any("Plain blacklist directive for nvidia" in w for w in res["warnings"]))
+        self.assertFalse(any("/etc/modprobe.d" in w for w in res["warnings"]))
+
+        # Same-name file in run/ masks usr/lib/.
+        self.put(run_root, "modprobe.d/50-vendor.conf", "# masked at runtime\n")
+        res = collect_roots()
+        policy = res["boot_policy"]
+        self.assertEqual(policy["mode"], "unconfigured")
+        self.assertFalse(policy["blacklists_stock_nvidia"])
+        self.assertIn("run/modprobe.d/50-vendor.conf", policy["files"])
+        self.assertNotIn("usr/lib/modprobe.d/50-vendor.conf", policy["files"])
+
+        # Same-name file in etc/ masks both run/ and usr/lib/.
+        self.put(self.etc, "modprobe.d/50-vendor.conf", "install nvidia /bin/false\n")
+        res = collect_roots()
+        policy = res["boot_policy"]
+        self.assertEqual(policy["mode"], "stock_blacklisted_external")
+        self.assertTrue(policy["has_blocking_install_override"])
+        self.assertFalse(policy["has_blacklist_nvidia"])
+        self.assertIn("etc/modprobe.d/50-vendor.conf", policy["files"])
+        self.assertNotIn("run/modprobe.d/50-vendor.conf", policy["files"])
+
+        # Vendor autoload in usr/lib/modules-load.d is detected and masked by empty etc/.
+        (self.etc / "modprobe.d/50-vendor.conf").unlink()
+        (run_root / "modprobe.d/50-vendor.conf").unlink()
+        (usr_lib_root / "modprobe.d/50-vendor.conf").unlink()
+        self.put(usr_lib_root, "modules-load.d/nvdriver.conf", "nvidia_rs\n")
+        res = collect_roots()
+        self.assertTrue(res["boot_policy"]["autoloads_nvidia_rs"])
+        self.assertEqual(res["boot_policy"]["mode"], "half_applied")
+        self.put(self.etc, "modules-load.d/nvdriver.conf", "")
+        res = collect_roots()
+        self.assertFalse(res["boot_policy"]["autoloads_nvidia_rs"])
+        self.assertEqual(res["boot_policy"]["mode"], "unconfigured")
+
+        # Symlinked lib -> usr/lib deduplicates basenames cleanly.
+        lib_root = self.root / "lib"
+        lib_root.symlink_to(usr_lib_root)
+        res = preflight.boot_policy(
+            self.etc,
+            policy_roots=[("etc", self.etc), ("run", run_root), ("usr/lib", usr_lib_root), ("lib", lib_root)],
+        )
+        self.assertEqual(res["directories"]["lib/modules-load.d"], "visible")
+        self.assertIn("etc/modules-load.d/nvdriver.conf", res["files"])
+        self.assertNotIn("usr/lib/modules-load.d/nvdriver.conf", res["files"])
+        self.assertNotIn("lib/modules-load.d/nvdriver.conf", res["files"])
+
+        # Inaccessible higher-precedence file masks lower-precedence file and forces unverified.
+        self.put(self.etc, "modprobe.d/50-vendor.conf", "options nvidia_rs a=1\n")
+        self.put(usr_lib_root, "modprobe.d/50-vendor.conf", "blacklist nvidia\n")
+        original_open = Path.open
+
+        def open_deny(self_path, *args, **kwargs):
+            if self_path == self.etc / "modprobe.d/50-vendor.conf":
+                raise PermissionError("denied")
+            return original_open(self_path, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", open_deny):
+            res = collect_roots()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertTrue(res["boot_policy"]["unreadable"])
+        self.assertEqual(res["boot_policy"]["files"]["etc/modprobe.d/50-vendor.conf"]["state"], "inaccessible")
+        self.assertNotIn("usr/lib/modprobe.d/50-vendor.conf", res["boot_policy"]["files"])
+        self.assertFalse(res["boot_policy"]["has_blacklist_nvidia"])
+
+        # Inaccessible etc/modprobe.d forces unverified even when usr/lib/modprobe.d is readable
+        # and contains a vendor blacklist.
+        (self.etc / "modprobe.d").mkdir(parents=True, exist_ok=True)
+        original_iterdir = Path.iterdir
+
+        def iterdir_deny(self_path):
+            if self_path == self.etc / "modprobe.d":
+                raise PermissionError("denied")
+            return original_iterdir(self_path)
+
+        with mock.patch.object(Path, "iterdir", iterdir_deny):
+            res = collect_roots()
+        self.assertEqual(res["boot_policy"]["mode"], "unverified")
+        self.assertTrue(res["boot_policy"]["unreadable"])
+        self.assertEqual(res["boot_policy"]["directories"]["etc/modprobe.d"], "inaccessible")
+        self.assertEqual(res["boot_policy"]["directories"]["usr/lib/modprobe.d"], "visible")
+        self.assertTrue(res["boot_policy"]["has_blacklist_nvidia"])
+
+        # policy_roots validation rejects bare paths, empty lists, empty labels, and duplicate labels.
+        for bad in (
+            [self.etc],
+            [],
+            [("", self.etc)],
+            [("etc", self.etc), ("etc", run_root)],
+        ):
+            with self.assertRaises(ValueError):
+                preflight.boot_policy(self.etc, policy_roots=bad)
 
     def test_summary_cli_output(self):
         self.prepared()

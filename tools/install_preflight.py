@@ -20,6 +20,13 @@ KERNEL_FLAGS = (
 )
 TOOLS = ("make", "rustc", "python3", "modinfo", "cc", "clang",
          "ld", "ld.lld", "nm", "llvm-nm", "objdump", "readelf")
+DEFAULT_POLICY_ROOTS = (
+    ("etc", Path("/etc")),
+    ("run", Path("/run")),
+    ("usr/local/lib", Path("/usr/local/lib")),
+    ("usr/lib", Path("/usr/lib")),
+    ("lib", Path("/lib")),
+)
 
 
 def read_text(path):
@@ -195,7 +202,8 @@ def vfio_status(sys_root):
 
 def _read_policy_file(path):
     try:
-        data = path.read_text(encoding="utf-8")
+        with path.open("rb") as handle:
+            data = handle.read().decode("utf-8")
     except FileNotFoundError:
         return "missing", ""
     except PermissionError:
@@ -208,23 +216,32 @@ def _read_policy_file(path):
 
 
 def _iter_modprobe_logical_lines(data):
-    """Join modprobe.d(5) backslash-continued physical lines before skipping comments."""
+    """Apply kmod-style backslash escaping and line continuations before skipping comments."""
     buf = []
-    for raw in data.split("\n"):
-        line = raw[:-1] if raw.endswith("\r") else raw
-        trailing_bs = len(line) - len(line.rstrip("\\"))
-        if trailing_bs % 2 == 1:
-            buf.append(line[:-1])
+    i = 0
+    n = len(data)
+    while i < n:
+        ch = data[i]
+        if ch == "\\":
+            if i + 1 < n:
+                nxt = data[i + 1]
+                if nxt == "\n":
+                    i += 2
+                    continue
+                buf.append(nxt)
+                i += 2
+                continue
+            i += 1
             continue
-        if buf:
-            buf.append(line)
-            logical = "".join(buf)
+        if ch == "\n":
+            stripped = "".join(buf).strip()
             buf.clear()
-        else:
-            logical = line
-        stripped = logical.strip()
-        if stripped and not stripped.startswith("#"):
-            yield stripped
+            if stripped and not stripped.startswith("#"):
+                yield stripped
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
     if buf:
         stripped = "".join(buf).strip()
         if stripped and not stripped.startswith("#"):
@@ -280,9 +297,34 @@ def _parse_modules_load_file(path):
     }
 
 
-def boot_policy(etc_root):
+def _resolve_policy_roots(etc_root, policy_roots):
+    if policy_roots is not None:
+        resolved = []
+        seen_labels = set()
+        for item in policy_roots:
+            if not isinstance(item, tuple) or len(item) != 2:
+                raise ValueError("policy_roots entries must be (label, path) pairs")
+            label, path = item
+            if not isinstance(label, str) or not label:
+                raise ValueError("policy_roots labels must be non-empty strings")
+            if label in seen_labels:
+                raise ValueError(f"duplicate policy_roots label: {label}")
+            seen_labels.add(label)
+            resolved.append((label, Path(path)))
+        if not resolved:
+            raise ValueError("policy_roots must not be empty")
+        return tuple(resolved)
+    if etc_root == Path("/etc"):
+        return DEFAULT_POLICY_ROOTS
+    return (("etc", etc_root),)
+
+
+def boot_policy(etc_root, policy_roots=None):
+    roots = _resolve_policy_roots(etc_root, policy_roots)
     files = {}
     dir_states = {}
+    seen_modprobe = set()
+    seen_modules_load = set()
     nv_bl = False
     ext_bl = False
     has_blacklist = False
@@ -291,39 +333,42 @@ def boot_policy(etc_root):
     auto = False
     opts = False
 
-    modprobe_dir = etc_root / "modprobe.d"
-    mp_entries, mp_vis = directory_entries(modprobe_dir)
-    dir_states["modprobe.d"] = mp_vis
-    if mp_vis == "visible":
-        for entry in mp_entries:
-            if not entry.name.endswith(".conf"):
-                continue
-            parsed = _parse_modprobe_file(entry)
-            files[f"modprobe.d/{entry.name}"] = parsed
-            if entry.name == "nvdriver.conf":
-                nv_bl = parsed["blacklists_stock_nvidia"]
-            elif parsed["blacklists_stock_nvidia"]:
-                ext_bl = True
-            if parsed["has_blacklist_nvidia"]:
-                has_blacklist = True
-            if parsed["has_blocking_install_override"]:
-                has_blocking_install = True
-            if parsed["has_unverified_install_override"]:
-                has_unverified_install = True
-            if parsed["has_nvidia_rs_options"]:
-                opts = True
+    for label, root in roots:
+        modprobe_dir = root / "modprobe.d"
+        mp_entries, mp_vis = directory_entries(modprobe_dir)
+        dir_states[f"{label}/modprobe.d"] = mp_vis
+        if mp_vis == "visible":
+            for entry in mp_entries:
+                if not entry.name.endswith(".conf") or entry.name in seen_modprobe:
+                    continue
+                seen_modprobe.add(entry.name)
+                parsed = _parse_modprobe_file(entry)
+                files[f"{label}/modprobe.d/{entry.name}"] = parsed
+                if entry.name == "nvdriver.conf":
+                    nv_bl = parsed["blacklists_stock_nvidia"]
+                elif parsed["blacklists_stock_nvidia"]:
+                    ext_bl = True
+                if parsed["has_blacklist_nvidia"]:
+                    has_blacklist = True
+                if parsed["has_blocking_install_override"]:
+                    has_blocking_install = True
+                if parsed["has_unverified_install_override"]:
+                    has_unverified_install = True
+                if parsed["has_nvidia_rs_options"]:
+                    opts = True
 
-    ml_dir = etc_root / "modules-load.d"
-    ml_entries, ml_vis = directory_entries(ml_dir)
-    dir_states["modules-load.d"] = ml_vis
-    if ml_vis == "visible":
-        for entry in ml_entries:
-            if not entry.name.endswith(".conf"):
-                continue
-            parsed = _parse_modules_load_file(entry)
-            files[f"modules-load.d/{entry.name}"] = parsed
-            if parsed["autoloads_nvidia_rs"]:
-                auto = True
+        ml_dir = root / "modules-load.d"
+        ml_entries, ml_vis = directory_entries(ml_dir)
+        dir_states[f"{label}/modules-load.d"] = ml_vis
+        if ml_vis == "visible":
+            for entry in ml_entries:
+                if not entry.name.endswith(".conf") or entry.name in seen_modules_load:
+                    continue
+                seen_modules_load.add(entry.name)
+                parsed = _parse_modules_load_file(entry)
+                files[f"{label}/modules-load.d/{entry.name}"] = parsed
+                if parsed["autoloads_nvidia_rs"]:
+                    auto = True
 
     bad_dir = any(s not in ("visible", "missing") for s in dir_states.values())
     bad_file = any(e["state"] not in ("readable", "missing") for e in files.values())
@@ -350,6 +395,7 @@ def boot_policy(etc_root):
         "autoloads_nvidia_rs": auto,
         "has_nvidia_rs_options": opts,
         "unreadable": bad_dir or bad_file,
+        "search_roots": [label for label, _ in roots],
         "directories": dir_states,
         "files": files,
     }
@@ -488,7 +534,7 @@ def select_kernel_output(release, explicit=None, environ=None):
 
 def collect(release, output, sys_root=Path("/sys"),
             firmware_root=Path("/lib/firmware"), which=shutil.which,
-            etc_root=Path("/etc")):
+            etc_root=Path("/etc"), policy_roots=None):
     files = {name: (file_state(output / name) if output is not None else "unverified") for name in (
         "Makefile", ".config", "include/config/auto.conf",
         "include/generated/autoconf.h", "include/config/kernel.release", "Module.symvers",
@@ -580,27 +626,27 @@ def collect(release, output, sys_root=Path("/sys"),
             warnings.append(
                 f"NVIDIA GPU {dev['bdf']} IOMMU group isolation could not be verified"
             )
-    policy = boot_policy(etc_root)
+    policy = boot_policy(etc_root, policy_roots=policy_roots)
     if policy["unreadable"]:
         warnings.append("Boot/modprobe policy could not be completely read; conflict check is unverified")
     if policy["half_applied"]:
         warnings.append(
-            "/etc/modprobe.d/nvdriver.conf and /etc/modules-load.d/nvdriver.conf "
+            "Effective modprobe.d/nvdriver.conf and modules-load.d configuration "
             "disagree (half-applied autoload/trial config)"
         )
     if policy["has_blocking_install_override"]:
         warnings.append(
-            "Blocking install override for nvidia found in /etc/modprobe.d; "
+            "Blocking install override for nvidia found in modprobe.d; "
             "GRUB/initramfs stock fallback is unverified and may fail until removed and initramfs rebuilt"
         )
     if policy["has_blacklist_nvidia"]:
         warnings.append(
-            "Plain blacklist directive for nvidia found in /etc/modprobe.d "
+            "Plain blacklist directive for nvidia found in modprobe.d "
             "(suppresses alias autoload); GRUB/initramfs stock fallback is unverified"
         )
     if policy["has_unverified_install_override"]:
         warnings.append(
-            "Unverified install override for nvidia found in /etc/modprobe.d "
+            "Unverified install override for nvidia found in modprobe.d "
             "(command not evaluated or disclosed); GRUB/initramfs stock fallback is unverified"
         )
     firmware = firmware_inventory(firmware_root, release)
