@@ -1,0 +1,600 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Read-only, redacted field-report collector building on install_preflight.py.
+
+Never opens /dev/nvidia*, invokes nvidia-smi/CUDA, runs sudo, or writes system files.
+Outputs paste-ready Markdown (matching .github/ISSUE_TEMPLATE/bug_report.yml) or JSON.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import socket
+import stat
+import subprocess
+import sys
+from typing import Any, Callable
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import install_preflight as preflight  # noqa: E402
+
+SCHEMA_VERSION = 1
+MAX_PARAM_BYTES = 1024
+DEFAULT_DMESG_LINES = 80
+DEFAULT_LIB_DIRS = (
+    Path("/usr/lib/x86_64-linux-gnu"),
+    Path("/usr/lib/aarch64-linux-gnu"),
+    Path("/usr/lib64"),
+    Path("/usr/lib"),
+    Path("/usr/local/lib"),
+)
+# Duplicated from tools/vm/run_vfio_guest.py (AGENTS.md §4): avoids importing the 3,200-line VM runner here.
+_GIT_LOCAL_ENV = (
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+)
+_DMESG_FILTER_RE = re.compile(r"nvidia_rs|nv_rs|NVRM|\bXid\b|vfio-pci", re.IGNORECASE)
+_LIBCUDA_VER_RE = re.compile(r"^libcuda\.so\.(\d+(?:\.\d+)+)$")
+_UUID_RE = re.compile(
+    r"\b(?:(GPU|MIG)-)?[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b"
+)
+_HOME_PATH_RE = re.compile(r"/(?:home|Users)/[^/\s'\":,;)\]]+")
+_MAC_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b")
+_IPV4_OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+_IPV4_ADDR = rf"(?:{_IPV4_OCTET}\.){{3}}{_IPV4_OCTET}"
+_IPV4_RE = re.compile(rf"(?<![0-9.]){_IPV4_ADDR}(?![0-9.])")
+_IPV6_ZONE = r"(?:%[A-Za-z0-9._-]+)?"
+_IPV6_RE = re.compile(
+    rf"(?<![0-9A-Za-z_:])(?:"
+    rf"(?:[0-9a-fA-F]{{1,4}}:){{7}}[0-9a-fA-F]{{1,4}}"
+    rf"|(?:[0-9a-fA-F]{{1,4}}:){{6}}{_IPV4_ADDR}"
+    rf"|::(?:[fF]{{4}}(?::0{{1,4}})?:)?{_IPV4_ADDR}"
+    rf"|(?:[0-9a-fA-F]{{1,4}}:){{1,5}}:{_IPV4_ADDR}"
+    rf"|(?:[0-9a-fA-F]{{1,4}}:){{1,7}}:(?:[0-9a-fA-F]{{1,4}}(?::[0-9a-fA-F]{{1,4}}){{0,5}})?"
+    rf"|::(?:[0-9a-fA-F]{{1,4}}:){{0,6}}[0-9a-fA-F]{{1,4}}"
+    rf"){_IPV6_ZONE}(?![0-9A-Za-z_:])"
+)
+_PRESERVED_KEYS = frozenset({
+    "schema",
+    "redacted",
+    "status",
+    "visibility",
+    "parameters_visibility",
+    "running_kernel",
+    "target_kernel",
+    "configured_release",
+    "host_architecture",
+    "id",
+    "version_id",
+    "commit_short",
+    "initstate",
+    "driver",
+    "flags",
+    "source_flags",
+    "libcuda_versions",
+    "bdf",
+    "device",
+    "state",
+    "mode",
+    "safety",
+    "scope",
+})
+_DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _isolated_git_env(
+    environ: dict[str, str] | None = None,
+    *,
+    repo_root: Path | None = None,
+) -> dict[str, str]:
+    env = dict(os.environ if environ is None else environ)
+    for var in _GIT_LOCAL_ENV:
+        env.pop(var, None)
+    env["LC_ALL"] = "C"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    if repo_root is not None:
+        env["GIT_CEILING_DIRECTORIES"] = str(repo_root.resolve().parent)
+    return env
+
+
+def _read_regular_bounded(
+    path: Path,
+    max_bytes: int = MAX_PARAM_BYTES,
+    *,
+    follow_symlinks: bool = False,
+) -> str | None:
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
+    if not follow_symlinks and hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        target = max_bytes + 1
+        chunks: list[bytes] = []
+        total = 0
+        while total < target:
+            chunk = os.read(fd, target - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    raw = b"".join(chunks)
+    truncated = len(raw) > max_bytes
+    text = raw[:max_bytes].decode("utf-8", errors="replace").strip()
+    return f"{text}…<truncated>" if truncated else text
+
+
+def parse_os_release(etc_root: Path = Path("/etc")) -> dict[str, str | None]:
+    raw = _read_regular_bounded(etc_root / "os-release", max_bytes=8192, follow_symlinks=True)
+    if not raw:
+        raw = _read_regular_bounded(etc_root.parent / "usr/lib/os-release", max_bytes=8192, follow_symlinks=True)
+    parsed: dict[str, str] = {}
+    if raw:
+        for line in raw.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key, val = stripped.split("=", 1)
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                val = val[1:-1]
+            parsed[key.strip()] = val
+    return {
+        "pretty_name": parsed.get("PRETTY_NAME"),
+        "id": parsed.get("ID"),
+        "version_id": parsed.get("VERSION_ID"),
+    }
+
+
+def collect_git_info(
+    repo_root: Path,
+    *,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    timeout_s: float = 5.0,
+) -> dict[str, Any]:
+    info: dict[str, Any] = {
+        "commit_short": None,
+        "branch": None,
+        "dirty": None,
+        "status": "ok",
+    }
+    env = _isolated_git_env(repo_root=repo_root)
+    git_prefix = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(repo_root)]
+    try:
+        sha_proc = run_cmd(
+            [*git_prefix, "rev-parse", "--short", "HEAD"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+        )
+        if sha_proc.returncode != 0:
+            info["status"] = "unavailable"
+            return info
+        info["commit_short"] = sha_proc.stdout.strip() or None
+
+        br_proc = run_cmd(
+            [*git_prefix, "branch", "--show-current"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+        )
+        if br_proc.returncode == 0:
+            info["branch"] = br_proc.stdout.strip() or "detached"
+        else:
+            info["status"] = "partial"
+
+        st_proc = run_cmd(
+            [*git_prefix, "status", "--porcelain"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+        )
+        if st_proc.returncode == 0:
+            info["dirty"] = bool(st_proc.stdout.strip())
+        else:
+            info["status"] = "partial"
+    except FileNotFoundError:
+        info["status"] = "git_missing"
+    except subprocess.TimeoutExpired:
+        info["status"] = "timeout"
+    except OSError:
+        info["status"] = "unavailable"
+    return info
+
+
+def collect_loaded_modules(sys_root: Path = Path("/sys")) -> dict[str, Any]:
+    mod_root = sys_root / "module"
+    entries, visibility = preflight.directory_entries(mod_root)
+    modules: dict[str, dict[str, Any]] = {}
+    if visibility != "visible":
+        return {"visibility": visibility, "modules": modules}
+    for entry in entries:
+        if entry.name != "nvidia_rs" and not entry.name.startswith("nvidia_rs_"):
+            continue
+        params: dict[str, str] = {}
+        param_entries, param_vis = preflight.directory_entries(entry / "parameters")
+        if param_vis == "visible":
+            for pentry in param_entries:
+                val = _read_regular_bounded(pentry, follow_symlinks=False)
+                if val is not None:
+                    params[pentry.name] = val
+        modules[entry.name] = {
+            "initstate": _read_regular_bounded(entry / "initstate", follow_symlinks=False),
+            "version": _read_regular_bounded(entry / "version", follow_symlinks=False),
+            "srcversion": _read_regular_bounded(entry / "srcversion", follow_symlinks=False),
+            "parameters": params,
+            "parameters_visibility": param_vis,
+        }
+    return {"visibility": visibility, "modules": modules}
+
+
+def collect_userspace_versions(lib_dirs: tuple[Path, ...] = DEFAULT_LIB_DIRS) -> dict[str, Any]:
+    versions: set[str] = set()
+    visibility: dict[str, str] = {}
+    for directory in lib_dirs:
+        entries, vis = preflight.directory_entries(directory)
+        visibility[str(directory)] = vis
+        if vis != "visible":
+            continue
+        for entry in entries:
+            match = _LIBCUDA_VER_RE.match(entry.name)
+            if not match:
+                continue
+            try:
+                if not stat.S_ISREG(entry.stat().st_mode):
+                    continue
+            except OSError:
+                continue
+            versions.add(match.group(1))
+    return {"libcuda_versions": sorted(versions), "visibility": visibility}
+
+
+def collect_dmesg_excerpt(
+    *,
+    max_lines: int = DEFAULT_DMESG_LINES,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    timeout_s: float = 5.0,
+) -> dict[str, Any]:
+    if max_lines <= 0:
+        return {"status": "disabled", "lines": []}
+    try:
+        proc = run_cmd(
+            ["dmesg", "--notime"],
+            env={**os.environ, "LC_ALL": "C"},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+        )
+    except FileNotFoundError:
+        return {"status": "dmesg_missing", "lines": []}
+    except PermissionError:
+        return {"status": "permission_denied", "lines": []}
+    except subprocess.TimeoutExpired:
+        return {"status": "timeout", "lines": []}
+    except OSError:
+        return {"status": "unavailable", "lines": []}
+    if proc.returncode != 0:
+        stderr_lower = (proc.stderr or "").lower()
+        status = "permission_denied" if "permission" in stderr_lower or "not permitted" in stderr_lower else "error"
+        return {"status": status, "lines": []}
+    matched = [line for line in proc.stdout.splitlines() if _DMESG_FILTER_RE.search(line)]
+    return {"status": "ok", "lines": matched[-max_lines:]}
+
+
+def _hostname_tokens(hostname: str | tuple[str, ...] | None) -> tuple[str, ...]:
+    if not hostname:
+        return ()
+    raw_names = (hostname,) if isinstance(hostname, str) else hostname
+    tokens: list[str] = []
+    seen_lower: set[str] = set()
+    for name in raw_names:
+        if not name:
+            continue
+        for candidate in (name, name.split(".", 1)[0]):
+            if len(candidate) >= 2 and candidate.lower() not in seen_lower:
+                seen_lower.add(candidate.lower())
+                tokens.append(candidate)
+    tokens.sort(key=len, reverse=True)
+    return tuple(tokens)
+
+
+def _replace_uuid(match: re.Match[str]) -> str:
+    prefix = match.group(1)
+    return f"{prefix}-<REDACTED>" if prefix else "<UUID>"
+
+
+def redact_text(text: str, *, hostname: str | tuple[str, ...] | None = None) -> str:
+    """Redact hostnames, user home paths, IPv4/IPv6 addresses, MAC addresses, and UUIDs."""
+    out = _UUID_RE.sub(_replace_uuid, text)
+    out = _HOME_PATH_RE.sub(lambda m: f"/{m.group(0).split('/', 2)[1]}/<USER>", out)
+    out = _MAC_RE.sub("<MAC>", out)
+    out = _IPV6_RE.sub("<IP>", out)
+    out = _IPV4_RE.sub("<IP>", out)
+    for token in _hostname_tokens(hostname):
+        out = re.sub(
+            rf"(?<![A-Za-z0-9_-]){re.escape(token)}(?![A-Za-z0-9_-])",
+            "<HOST>",
+            out,
+            flags=re.IGNORECASE,
+        )
+    return out
+
+
+def _redact_obj(
+    value: Any,
+    *,
+    hostname: str | tuple[str, ...] | None,
+    key: str | None = None,
+    parent_key: str | None = None,
+    preserve: bool = False,
+) -> Any:
+    if isinstance(value, str):
+        return value if preserve else redact_text(value, hostname=hostname)
+    if isinstance(value, list):
+        return [
+            _redact_obj(
+                item,
+                hostname=hostname,
+                key=key,
+                parent_key=parent_key,
+                preserve=preserve,
+            )
+            for item in value
+        ]
+    if isinstance(value, dict):
+        redact_keys = (
+            (key == "files" and parent_key == "boot_policy")
+            or (key == "visibility" and parent_key in ("firmware", "userspace"))
+        )
+        out: dict[Any, Any] = {}
+        for k, v in value.items():
+            new_k = redact_text(k, hostname=hostname) if (redact_keys and isinstance(k, str)) else k
+            child_preserve = preserve or (isinstance(k, str) and k in _PRESERVED_KEYS)
+            out[new_k] = _redact_obj(
+                v,
+                hostname=hostname,
+                key=k if isinstance(k, str) else None,
+                parent_key=key,
+                preserve=child_preserve,
+            )
+        return out
+    return value
+
+
+def collect_report(
+    *,
+    repo_root: Path = _DEFAULT_REPO_ROOT,
+    kernel_release: str | None = None,
+    kernel_output: str | Path | None = None,
+    sys_root: Path = Path("/sys"),
+    firmware_root: Path = Path("/lib/firmware"),
+    etc_root: Path = Path("/etc"),
+    policy_roots: Any = None,
+    lib_dirs: tuple[Path, ...] = DEFAULT_LIB_DIRS,
+    which: Callable[[str], str | None] = preflight.shutil.which,
+    include_dmesg: bool = False,
+    dmesg_lines: int = DEFAULT_DMESG_LINES,
+    redact: bool = True,
+    hostname: str | None = None,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, Any]:
+    uname = platform.uname()
+    release = kernel_release if kernel_release is not None else os.environ.get("KERNEL_UNAME", uname.release)
+    output = preflight.select_kernel_output(release, explicit=kernel_output)
+    preflight_data = preflight.collect(
+        release,
+        output,
+        sys_root=sys_root,
+        firmware_root=firmware_root,
+        which=which,
+        etc_root=etc_root,
+        policy_roots=policy_roots,
+    )
+    if hostname is not None:
+        host_tokens: str | tuple[str, ...] | None = hostname
+    else:
+        host_tokens = _hostname_tokens((socket.gethostname(), uname.node)) or None
+    report: dict[str, Any] = {
+        "schema": SCHEMA_VERSION,
+        "redacted": redact,
+        "os": parse_os_release(etc_root),
+        "git": collect_git_info(repo_root, run_cmd=run_cmd),
+        "userspace": collect_userspace_versions(lib_dirs),
+        "loaded_modules": collect_loaded_modules(sys_root),
+        "preflight": preflight_data,
+        "dmesg": (
+            collect_dmesg_excerpt(max_lines=dmesg_lines, run_cmd=run_cmd)
+            if include_dmesg
+            else {"status": "skipped", "lines": []}
+        ),
+        "safety": "Read-only collection; no /dev/nvidia* opens, no nvidia-smi/CUDA calls, no sudo.",
+    }
+    if redact:
+        report = _redact_obj(report, hostname=host_tokens)
+        report["redacted"] = True
+    return report
+
+
+def _markdown_fence(text: str) -> str:
+    longest = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
+    return "`" * max(3, longest + 1)
+
+
+def format_markdown(report: dict[str, Any]) -> str:
+    """Render report as Markdown aligned with .github/ISSUE_TEMPLATE/bug_report.yml."""
+    pf = report["preflight"]
+    os_info = report["os"]
+    git_info = report["git"]
+    mods = report["loaded_modules"]["modules"]
+    kb = pf["kernel_build"]
+    flags = kb.get("flags", {})
+    modversions = flags.get("CONFIG_MODVERSIONS") or "unknown"
+    userspace = report["userspace"]["libcuda_versions"]
+    userspace_str = ", ".join(userspace) if userspace else "not found"
+    commit_str = git_info.get("commit_short") or git_info.get("status", "unknown")
+    if git_info.get("dirty"):
+        commit_str = f"{commit_str} (dirty)"
+
+    lines: list[str] = [
+        "### GPU model & PCI ID",
+        "",
+    ]
+    funcs = pf["pci"]["nvidia_functions"]
+    if funcs:
+        for dev in funcs:
+            iommu = dev.get("iommu", {})
+            grp = iommu.get("group")
+            grp_str = f"iommu_group={grp}" if grp is not None else "iommu=unknown"
+            lines.append(
+                f"- `{dev.get('bdf', '?')}` device=`{dev.get('device') or '?'}` "
+                f"driver=`{dev.get('driver') or 'unbound'}` ({grp_str})"
+            )
+    else:
+        lines.append("- None detected")
+
+    distro = os_info.get("pretty_name") or os_info.get("id") or "unknown"
+    running_kernel = pf.get("running_kernel", "unknown")
+    target_kernel = pf.get("target_kernel", running_kernel)
+    kernel_str = (
+        f"`{running_kernel}`"
+        if target_kernel == running_kernel
+        else f"`{running_kernel}` (target `{target_kernel}`)"
+    )
+    lines.extend([
+        "",
+        "### Linux distro, kernel & CONFIG_MODVERSIONS",
+        "",
+        f"{distro}, kernel {kernel_str} (`{pf.get('host_architecture', 'unknown')}`), "
+        f"`CONFIG_MODVERSIONS={modversions}`, Secure Boot `{pf['secure_boot'].get('state', 'unknown')}`",
+        "",
+        "### NVIDIA userspace version & nvdriver commit SHA",
+        "",
+        f"libcuda: `{userspace_str}`; nvdriver: `{commit_str}`",
+        "",
+        "### Module parameters & launch method",
+        "",
+    ])
+    if mods:
+        for mod_name, info in sorted(mods.items()):
+            params = " ".join(f"{k}={v}" for k, v in sorted(info.get("parameters", {}).items()))
+            lines.append(
+                f"- `{mod_name}` (state=`{info.get('initstate') or 'unknown'}`): "
+                f"{params or 'no readable parameters'}"
+            )
+    else:
+        lines.append("- `nvidia_rs` not loaded")
+
+    summary_text = preflight.format_summary(pf)
+    summary_fence = _markdown_fence(summary_text)
+    lines.extend([
+        "",
+        "### Preflight summary",
+        "",
+        f"{summary_fence}text",
+        summary_text,
+        summary_fence,
+    ])
+
+    dmesg = report["dmesg"]
+    if dmesg["status"] not in ("skipped", "disabled"):
+        lines.extend(["", "### Kernel log excerpt (dmesg)", ""])
+        if dmesg["lines"]:
+            dmesg_body = "\n".join(dmesg["lines"])
+            dmesg_fence = _markdown_fence(dmesg_body)
+            lines.append(f"{dmesg_fence}text")
+            lines.append(dmesg_body)
+            lines.append(dmesg_fence)
+        else:
+            lines.append(f"_No matching lines (status: `{dmesg['status']}`)._")
+
+    lines.extend([
+        "",
+        f"_Redacted: `{report['redacted']}`. {report['safety']}_",
+    ])
+    return "\n".join(lines)
+
+
+def _positive_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer: {raw!r}") from exc
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be > 0")
+    return value
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo-root", type=Path, default=_DEFAULT_REPO_ROOT)
+    parser.add_argument("--kernel-release", default=os.environ.get("KERNEL_UNAME", platform.release()))
+    parser.add_argument("--kernel-output", help="Prepared kernel build tree")
+    parser.add_argument("--include-dmesg", action="store_true", help="Include filtered dmesg excerpt")
+    parser.add_argument(
+        "--dmesg-lines",
+        type=_positive_int,
+        default=DEFAULT_DMESG_LINES,
+        help=f"Maximum filtered dmesg lines to include (default: {DEFAULT_DMESG_LINES})",
+    )
+    parser.add_argument("--no-redact", action="store_true", help="Disable default privacy redaction")
+    parser.add_argument("--json", action="store_true", help="Emit JSON instead of Markdown")
+    args = parser.parse_args(argv)
+
+    report = collect_report(
+        repo_root=args.repo_root,
+        kernel_release=args.kernel_release,
+        kernel_output=args.kernel_output,
+        include_dmesg=args.include_dmesg,
+        dmesg_lines=args.dmesg_lines,
+        redact=not args.no_redact,
+    )
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_markdown(report))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
