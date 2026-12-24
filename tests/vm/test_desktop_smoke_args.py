@@ -2,9 +2,13 @@
 """Argument parsing of tools/desktop_drm_smoke.c. Built with -DSMOKE_PARSE_ONLY: it prints what it parsed and exits
 before opening anything, so no case can reach a device node (every path below is nonexistent anyway)."""
 import os
-import shlex
 import subprocess
 import tempfile
+
+if __package__:
+    from .cc_helper import cc_cmd
+else:
+    from cc_helper import cc_cmd
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 NO = "/nonexistent"
@@ -13,8 +17,7 @@ NO = "/nonexistent"
 def main():
     with tempfile.TemporaryDirectory() as d:
         exe = os.path.join(d, "smoke")
-        raw_cc = os.environ.get("CC", "cc")
-        cc = [raw_cc] if (os.path.isfile(raw_cc) and os.access(raw_cc, os.X_OK)) else (shlex.split(raw_cc) or ["cc"])
+        cc = cc_cmd()
         subprocess.run([*cc, "-O0", "-Wall", "-Wextra", "-Werror", "-DSMOKE_PARSE_ONLY", "-o", exe,
                         os.path.join(ROOT, "tools/desktop_drm_smoke.c")], check=True)
 

@@ -3,9 +3,13 @@
 
 STUB_DEVICES lists the renderer of each EGL device, STUB_BAD the 1-based devices that read back wrong pixels."""
 import os
-import shlex
 import subprocess
 import tempfile
+
+if __package__:
+    from .cc_helper import cc_cmd
+else:
+    from cc_helper import cc_cmd
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -81,8 +85,7 @@ def main():
         for name, src in (("egl.c", EGL), ("gles.c", GLES), ("gbm.c", GBM)):
             with open(os.path.join(d, name), "w") as f:
                 f.write(src)
-        raw_cc = os.environ.get("CC", "cc")
-        cc = [raw_cc] if (os.path.isfile(raw_cc) and os.access(raw_cc, os.X_OK)) else (shlex.split(raw_cc) or ["cc"])
+        cc = cc_cmd()
         subprocess.run([*cc, "-shared", "-fPIC", "-o", os.path.join(d, "libEGL.so.1"), os.path.join(d, "egl.c")], check=True)
         subprocess.run([*cc, "-shared", "-fPIC", "-o", os.path.join(d, "libGLESv2.so.2"), os.path.join(d, "gles.c"),
                         os.path.join(d, "libEGL.so.1"), "-Xlinker", "-rpath", "-Xlinker", d], check=True)
