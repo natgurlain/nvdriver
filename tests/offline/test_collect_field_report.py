@@ -449,8 +449,49 @@ class FieldReportCollectorTests(unittest.TestCase):
         self.assertIn("mac=<MAC>", red)
         self.assertEqual(collector.redact_text("peer 2001:db8::1: failed"), "peer <IP>: failed")
         self.assertEqual(collector.redact_text("peer:2001:db8::1"), "peer:<IP>")
+        self.assertEqual(collector.redact_text("nvidia_rs: iface:fe80::1"), "nvidia_rs: iface:<IP>")
+        self.assertEqual(collector.redact_text("src:fe80::1, dst:2001:db8::1"), "src:<IP>, dst:<IP>")
         self.assertEqual(collector.redact_text("x:2001:db8:aa:bb:cc:dd:ee:ff"), "x:<IP>")
+        self.assertEqual(collector.redact_text("2001:db8::1:failed"), "<IP>:failed")
         self.assertEqual(collector.redact_text("fe80::1%eth0: failed"), "<IP>: failed")
+        self.assertEqual(collector.redact_text("[2001:db8::abcd:192.168.10.42]:443"), "[<IP>]:443")
+        self.assertEqual(collector.redact_text("2001:db8::abcd:192.168.10.42:443"), "<IP>:443")
+        self.assertEqual(collector.redact_text("2001:db8::abcd:192.168.10.42."), "<IP>.")
+        self.assertEqual(
+            collector.redact_text("2001:db8::abcd:192.168.10.42.5"),
+            "2001:db8::abcd:192.168.10.42.5",
+        )
+        self.assertEqual(
+            collector.redact_text("2001:db8::1:peer:2001:db8::2"),
+            "<IP>:peer:<IP>",
+        )
+        self.assertEqual(
+            collector.redact_text("src:fe80::1:dst:2001:db8::1"),
+            "src:<IP>:dst:<IP>",
+        )
+        self.assertEqual(
+            collector.redact_text("2001:db8::1:peer:fe80::2%eth0"),
+            "<IP>:peer:<IP>",
+        )
+        self.assertEqual(
+            collector.redact_text("src:fe80::1:dst:2001:db8::1%eth0"),
+            "src:<IP>:dst:<IP>",
+        )
+        self.assertEqual(collector.redact_text("fe80::1:foo%eth0"), "fe80::1:foo%eth0")
+        self.assertEqual(collector.redact_text("2001:db8:1:2:3:4:5:6:8080"), "<IP>:8080")
+        self.assertEqual(collector.redact_text("2001:db8:aa:bb:cc:dd:ee:ff:443"), "<IP>:443")
+        self.assertEqual(collector.redact_text("fe80::1%eth0:fe80::2"), "<IP>:<IP>")
+        self.assertEqual(collector.redact_text("fe80::1:foo%."), "fe80::1:foo%.")
+        self.assertEqual(collector.redact_text("fe80::1%."), "fe80::1%.")
+        self.assertEqual(collector.redact_text("fe80::1%"), "<IP>%")
+        self.assertEqual(collector.redact_text("host_2001:db8::1"), "host_2001:db8::1")
+        self.assertEqual(collector.redact_text("2001:db8::1:8080"), "<IP>")
+        self.assertEqual(collector.redact_text("cafe:2001:db8::1"), "<IP>")
+        self.assertEqual(collector.redact_text("addr:2001:db8::1"), "addr:<IP>")
+        long_run = "a" * 50_000
+        self.assertEqual(collector.redact_text(long_run), long_run)
+        long_colons = "x:y:" * 10_000
+        self.assertEqual(collector.redact_text(long_colons), long_colons)
         self.assertEqual(collector.redact_text("0000:01:00.0 12:34:56 std::io peer::1"), "0000:01:00.0 12:34:56 std::io peer::1")
         self.assertIn("0000:01:00.0", red)
         self.assertIn("10de:1db5", red)

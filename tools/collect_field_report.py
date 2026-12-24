@@ -8,6 +8,7 @@ Outputs paste-ready Markdown (matching .github/ISSUE_TEMPLATE/bug_report.yml) or
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -60,17 +61,10 @@ _MAC_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b")
 _IPV4_OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
 _IPV4_ADDR = rf"(?:{_IPV4_OCTET}\.){{3}}{_IPV4_OCTET}"
 _IPV4_RE = re.compile(rf"(?<![0-9.]){_IPV4_ADDR}(?![0-9.])")
-_IPV6_ZONE = r"(?:%[A-Za-z0-9._-]+)?"
-_IPV6_RE = re.compile(
-    rf"(?<![0-9A-Za-z_])(?<![0-9A-Fa-f]:)(?:"
-    rf"(?:[0-9a-fA-F]{{1,4}}:){{6}}{_IPV4_ADDR}"
-    rf"|(?:[0-9a-fA-F]{{1,4}}:){{1,5}}:(?:[0-9a-fA-F]{{1,4}}:){{0,4}}{_IPV4_ADDR}"
-    rf"|::(?:[0-9a-fA-F]{{1,4}}:){{0,5}}{_IPV4_ADDR}"
-    rf"|(?:[0-9a-fA-F]{{1,4}}:){{7}}[0-9a-fA-F]{{1,4}}"
-    rf"|(?:[0-9a-fA-F]{{1,4}}:){{1,7}}:(?:[0-9a-fA-F]{{1,4}}(?::[0-9a-fA-F]{{1,4}}){{0,5}})?"
-    rf"|::(?:[0-9a-fA-F]{{1,4}}:){{0,6}}[0-9a-fA-F]{{1,4}}"
-    rf"){_IPV6_ZONE}(?![0-9A-Za-z_])(?!:[:0-9A-Fa-f])(?!\.[0-9])"
-)
+_IPV4_FULL_RE = re.compile(rf"^{_IPV4_ADDR}$")
+_HEX_GROUP_RE = re.compile(r"^[0-9a-fA-F]{1,4}$")
+_UNDERSCORE_HEX_SUFFIX_RE = re.compile(r"_[0-9a-fA-F]{1,4}$")
+_IPV6_CANDIDATE_RE = re.compile(r"[0-9A-Za-z_.:]+(?:%[A-Za-z0-9._-]+)?")
 _PRESERVED_KEYS = frozenset({
     "schema",
     "redacted",
@@ -347,12 +341,124 @@ def _replace_uuid(match: re.Match[str]) -> str:
     return f"{prefix}-<REDACTED>" if prefix else "<UUID>"
 
 
+def _is_ipv6_separator(part: str) -> bool:
+    return (
+        part != ""
+        and "." not in part
+        and not _HEX_GROUP_RE.fullmatch(part)
+        and not _IPV4_FULL_RE.fullmatch(part)
+        and not _UNDERSCORE_HEX_SUFFIX_RE.search(part)
+    )
+
+
+def _redact_ipv6_segment(segment: str, zone: str = "") -> str | None:
+    parts = segment.split(":")
+    if len(parts) < 2:
+        return None
+    start = 0
+    end = len(parts)
+    # Strip non-hex leading labels (e.g. iface:, src:, peer:, x:) without crossing :: or
+    # underscore-joined hex prefixes like host_2001:db8::1.
+    while (
+        end - start > 2
+        and parts[start + 1] != ""
+        and not _HEX_GROUP_RE.fullmatch(parts[start])
+        and not _UNDERSCORE_HEX_SUFFIX_RE.search(parts[start])
+    ):
+        start += 1
+
+    # Strip trailing non-address labels (or :port after an IPv4 tail or full 8-group IPv6)
+    # when no zone ID is attached.
+    if not zone:
+        while end - start > 2:
+            last = parts[end - 1]
+            is_digits = last.isascii() and last.isdigit()
+            if last == "" and parts[end - 2] != "":
+                end -= 1
+            elif is_digits and (
+                _IPV4_FULL_RE.fullmatch(parts[end - 2])
+                or (end - start == 9 and "" not in parts[start:end])
+            ):
+                end -= 1
+            elif last != "" and "." not in last and not _HEX_GROUP_RE.fullmatch(last):
+                end -= 1
+            else:
+                break
+
+    candidate = ":".join(parts[start:end])
+    if candidate == "::":
+        return None
+    try:
+        ipaddress.IPv6Address(f"{candidate}{zone}")
+    except ValueError:
+        return None
+    prefix = f"{':'.join(parts[:start])}:" if start > 0 else ""
+    suffix = f":{':'.join(parts[end:])}" if end < len(parts) else ""
+    return f"{prefix}<IP>{suffix}"
+
+
+def _redact_ipv6_token(match: re.Match[str]) -> str:
+    token = match.group(0)
+    if ":" not in token:
+        return token
+    trimmed = token.rstrip(".")
+    suffix = "." * (len(token) - len(trimmed))
+    if "%" in trimmed:
+        addr_part, zone_part = trimmed.split("%", 1)
+        if not zone_part:
+            return token
+        zone = f"%{zone_part}"
+    else:
+        addr_part = trimmed
+        zone = ""
+
+    single = _redact_ipv6_segment(addr_part, zone)
+    if single is not None:
+        return f"{single}{suffix}"
+
+    # Split colon-joined multi-address tokens across non-hex separator labels
+    # without breaking :: tokens such as peer::1 or std::io.
+    parts = addr_part.split(":")
+    out_parts: list[str] = []
+    chunk: list[str] = []
+    changed = False
+
+    def flush_chunk(segment_zone: str = "") -> None:
+        nonlocal changed
+        if not chunk:
+            return
+        redacted = _redact_ipv6_segment(":".join(chunk), segment_zone)
+        if redacted is not None:
+            out_parts.append(redacted)
+            changed = True
+        else:
+            out_parts.extend(chunk)
+        chunk.clear()
+
+    for idx, part in enumerate(parts):
+        adjacent_empty = (idx > 0 and parts[idx - 1] == "") or (
+            idx + 1 < len(parts) and parts[idx + 1] == ""
+        )
+        if not adjacent_empty and _is_ipv6_separator(part):
+            flush_chunk()
+            out_parts.append(part)
+        else:
+            chunk.append(part)
+    # Never drop a zone ID off a trailing malformed label such as fe80::1:foo%eth0.
+    if zone and not chunk:
+        return token
+    flush_chunk(zone)
+    if not changed:
+        return token
+    return f"{':'.join(out_parts)}{suffix}"
+
+
 def redact_text(text: str, *, hostname: str | tuple[str, ...] | None = None) -> str:
     """Redact hostnames, user home paths, IPv4/IPv6 addresses, MAC addresses, and UUIDs."""
     out = _UUID_RE.sub(_replace_uuid, text)
     out = _HOME_PATH_RE.sub(lambda m: f"/{m.group(0).split('/', 2)[1]}/<USER>", out)
     # Match full IPv6 (e.g. 2001:db8:aa:bb:cc:dd:ee:ff) before standalone MAC substrings.
-    out = _IPV6_RE.sub("<IP>", out)
+    out = _IPV6_CANDIDATE_RE.sub(_redact_ipv6_token, out)
     out = _MAC_RE.sub("<MAC>", out)
     out = _IPV4_RE.sub("<IP>", out)
     for token in _hostname_tokens(hostname):
