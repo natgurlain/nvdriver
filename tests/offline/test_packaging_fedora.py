@@ -511,10 +511,15 @@ class FedoraPackagingTests(unittest.TestCase):
                 (f'dkms_tree="{state_dir}/cache"\nmok_signing_key="$dkms_tree/mok.key"', True),
                 ('mok_signing_key="${dkms_tree}/key;old"', True),
                 ('mok_signing_key="${dkms_tree}/key" # don\'t parse this', True),
+                ('mok_signing_key="${dkms_tree}/key" # dkms_tree=/unused', True),
+                ('mok_signing_key="/var/lib/dkms_tree=key"', True),
+                ("other='1; dkms_tree[0]=/unused'", True),
                 (f'dkms_tree={state_dir}/cache#missing', False),
                 ('dkms_tree="$(false)"', False),
                 ('other=1 dkms_tree=/unused', False),
                 ('other=1;dkms_tree=/unused', False),
+                ('other=1; dkms_tree[0]=/unused', False),
+                ('other=1&&dkms_tree+=/unused', False),
             ):
                 with self.subTest(assignment=assignment):
                     reset_state()
