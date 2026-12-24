@@ -22,13 +22,13 @@ import argparse
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
-import difflib
 import json
 from pathlib import Path
 import os
 import re
 import subprocess
 import sys
+import tempfile
 from typing import TextIO
 import unicodedata
 
@@ -460,17 +460,17 @@ def _find_annotated_item_end(masked: str, start: int) -> int:
     # defaults) and fields/variants/arms (for `,` and braced const generics);
     # control-flow statements (`if`/`while`/`match`/`for`) still end at `{`.
     is_item = _skip_rust_item_prefix(masked, j) is not None
-    m_head = _IDENT_RE.match(masked, _skip_rust_label_prefix(masked, j))
-    is_control_flow = (
-        not is_item
-        and m_head is not None
-        and m_head.group(0) in {"if", "while", "match", "for"}
-    )
+    head_start = _skip_rust_label_prefix(masked, j)
+    m_head = _IDENT_RE.match(masked, head_start)
+    head_kw = m_head.group(0) if (not is_item and m_head is not None) else None
+    is_control_flow = head_kw in {"if", "while", "match", "for"}
+    in_pattern = head_kw == "for"
+    prev_starts_expr = head_kw in {"if", "while", "match"}
     paren = 0
     brack = 0
     angle = 0
     item_end = n
-    k = j
+    k = m_head.end() if is_control_flow and m_head is not None else j
     while k < n:
         c = masked[k]
         nxt = masked[k + 1] if k + 1 < n else ""
@@ -478,10 +478,14 @@ def _find_annotated_item_end(masked: str, start: int) -> int:
             paren += 1
         elif c == ")" and paren > 0:
             paren -= 1
+            if paren == 0 and brack == 0:
+                prev_starts_expr = False
         elif c == "[":
             brack += 1
         elif c == "]" and brack > 0:
             brack -= 1
+            if paren == 0 and brack == 0:
+                prev_starts_expr = False
         elif paren == 0 and brack == 0:
             if c == "-" and nxt == ">":
                 k += 2
@@ -491,23 +495,66 @@ def _find_annotated_item_end(masked: str, start: int) -> int:
                 k += 2
                 continue
             if c == "<" and nxt in ("<", "="):
+                prev_starts_expr = True
                 k += 2
                 continue
             if c == ">" and nxt == "=":
+                prev_starts_expr = True
                 k += 2
                 continue
             if c == ">" and nxt == ">" and angle == 0:
+                prev_starts_expr = True
                 k += 2
                 continue
             if c == "<":
                 angle += 1
+                if is_control_flow:
+                    prev_starts_expr = True
+                    k += 1
+                    continue
             elif c == ">" and angle > 0:
                 angle -= 1
+                if is_control_flow:
+                    prev_starts_expr = True
+                    k += 1
+                    continue
+            if is_control_flow:
+                if c.isspace():
+                    k += 1
+                    continue
+                if (c, nxt) in {("=", "="), ("!", "="), ("&", "&"), ("|", "|")}:
+                    prev_starts_expr = True
+                    k += 2
+                    continue
+                if c == "=":
+                    in_pattern = False
+                    prev_starts_expr = True
+                    k += 1
+                    continue
+                if c == "." and nxt == ".":
+                    prev_starts_expr = False
+                    k += 2
+                    continue
+                ident_end = _match_rust_ident(masked, k)
+                if ident_end is not None:
+                    tok = masked[k:ident_end]
+                    if tok == "let" and head_kw in {"if", "while"}:
+                        in_pattern = True
+                        prev_starts_expr = False
+                    elif tok == "in" and head_kw == "for":
+                        in_pattern = False
+                        prev_starts_expr = True
+                    elif tok in {"unsafe", "async", "const", "move"}:
+                        prev_starts_expr = True
+                    else:
+                        prev_starts_expr = False
+                    k = ident_end
+                    continue
         if paren == 0 and brack == 0:
             if c == ";":
                 item_end = k + 1
                 break
-            if c == "," and not is_item and angle == 0:
+            if c == "," and not is_item and not is_control_flow and angle == 0:
                 item_end = k + 1
                 break
             if c == "}":
@@ -516,11 +563,20 @@ def _find_annotated_item_end(masked: str, start: int) -> int:
                 break
             if c == "{":
                 brace_end = _find_matching_delim(masked, k, "{", "}")
+                if is_control_flow and (in_pattern or prev_starts_expr):
+                    prev_starts_expr = False
+                    k = brace_end + 1 if brace_end < n else n
+                    continue
                 if angle > 0 and not is_control_flow:
                     k = brace_end + 1 if brace_end < n else n
                     continue
                 item_end = brace_end + 1 if brace_end < n else n
                 break
+            if is_control_flow:
+                if c in "+-*/%!&|^,:" or c == ">":
+                    prev_starts_expr = True
+                else:
+                    prev_starts_expr = False
         k += 1
     if not is_item and m_head is not None and m_head.group(0) == "if":
         p = item_end
@@ -1457,26 +1513,46 @@ def _git_tree_modes(repo_root: Path, rev: str) -> dict[str, str]:
 
 
 def _diff_change_from_sources(old_path: str, old_src: str, new_src: str) -> DiffFileChange:
-    """Build a DiffFileChange matching `parse_git_diff_changes` for untracked replacements."""
-    old_lines = old_src.split("\n")
-    new_lines = new_src.split("\n")
-    change = DiffFileChange(old_path=old_path)
-    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
-        None, old_lines, new_lines, autojunk=False
-    ).get_opcodes():
-        if tag == "equal":
-            continue
-        old_count = i2 - i1
-        new_count = j2 - j1
-        old_start = i1 + 1 if old_count > 0 else i1
-        new_start = j1 + 1 if new_count > 0 else j1
-        change.hunks.append((old_start, old_count, new_start, new_count))
-        if new_count > 0:
-            change.added_lines.update(range(new_start, new_start + new_count))
-        if old_count > 0:
-            change.deletion_anchors.add(
-                new_start + new_count if new_count > 0 else new_start + 1
-            )
+    """Build a DiffFileChange via `git diff --no-index` for linear-time untracked replacements."""
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        (td_path / "old").write_bytes(old_src.encode("utf-8"))
+        (td_path / "new").write_bytes(new_src.encode("utf-8"))
+        diff_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        diff_env.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        proc = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.quotePath=false",
+                "-c",
+                "diff.interHunkContext=0",
+                "diff",
+                "--no-index",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--text",
+                "--unified=0",
+                "--no-color",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--",
+                "old",
+                "new",
+            ],
+            cwd=td_path,
+            env=diff_env,
+            capture_output=True,
+            check=False,
+        )
+    if proc.returncode not in (0, 1):
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git diff --no-index failed (rc={proc.returncode}): {err}")
+    parsed = parse_git_diff_changes(proc.stdout.decode("utf-8", errors="surrogateescape"))
+    change = parsed.get("new")
+    if change is None:
+        return DiffFileChange(old_path=old_path)
+    change.old_path = old_path
     return change
 
 

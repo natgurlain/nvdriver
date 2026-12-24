@@ -2462,6 +2462,33 @@ class RustHygieneTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertEqual(json.loads(buf.getvalue()), [])
 
+    def test_cfg_test_control_flow_braced_patterns_and_condition_blocks(self):
+        cases = [
+            ("#[cfg(test)]\nif let Flag { enabled: true } = flag {\n    a.fill(0);\n}\na.fill(1);\n", 6),
+            ("#[cfg(test)]\nwhile let Flag { enabled: true } = get() {\n    a.fill(0);\n}\na.fill(1);\n", 6),
+            ("#[cfg(test)]\nfor Flag { enabled, .. } in items {\n    a.fill(0);\n}\na.fill(1);\n", 6),
+            ("#[cfg(test)]\nif cond && let Flag { enabled: true } = flag {\n    a.fill(0);\n}\na.fill(1);\n", 6),
+            ("#[cfg(test)]\nif let A { x } | B { x } = v {\n    a.fill(0);\n}\na.fill(1);\n", 6),
+            ("#[cfg(test)]\nif { check() } {\n    a.fill(0);\n}\n{\n    a.fill(1);\n}\n", 7),
+            ("#[cfg(test)]\nif true {\n    a.fill(0);\n}\n{\n    a.fill(1);\n}\n", 7),
+            ("#[cfg(test)]\nfor x in 0.. {\n    a.fill(0);\n}\na.fill(1);\n", 6),
+            ("#[cfg(test)]\nif x == 1 {\n    a.fill(0);\n}\na.fill(1);\n", 6),
+            ("#[cfg(test)]\nif r#let {\n    a.fill(0);\n}\na.fill(1);\n", 6),
+        ]
+        for idx, (body, expected_line) in enumerate(cases):
+            with self.subTest(case=idx):
+                src = "fn f(a: &mut [u8]) {\n" + body + "}\n"
+                findings = hygiene.scan_source("src/nvidia/src/a.rs", src, rule="banned")
+                self.assertEqual([(f.line, f.check) for f in findings], [(expected_line, "fill")])
+
+    def test_diff_change_from_sources_scales_on_large_file(self):
+        lines = [f"let x_{i % 7} = {i % 13};\n" for i in range(4000)]
+        old_src = "".join(lines)
+        new_src = old_src + "pub fn extra() { unsafe {} }\n"
+        change = hygiene._diff_change_from_sources("src/nvidia/src/big.rs", old_src, new_src)
+        self.assertEqual(change.old_path, "src/nvidia/src/big.rs")
+        self.assertEqual(change.added_lines, {4001})
+
 
 if __name__ == "__main__":
     unittest.main()
