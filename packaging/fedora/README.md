@@ -59,9 +59,23 @@ Clean up the temporary build directory afterwards:
   `nvdriver-devnodes.service` or `tools/bind_dev_nodes.sh`); run
   `sudo bash tools/bind_dev_nodes.sh --bind` from the source checkout if you
   need `/dev/nvidia*` bind mounts.
-- If UEFI Secure Boot is enabled, configure DKMS MOK signing in
-  `/etc/dkms/framework.conf` (and enroll the key via `mokutil --import`) before
-  loading the built modules. See [docs/INSTALL.md](../../docs/INSTALL.md).
+- If UEFI Secure Boot is enabled, `%post` builds and signs the modules during
+  `dnf install`. Configure your signing key in `/etc/dkms/framework.conf` (with
+  the key files readable by `root`) **before** installing the RPM, or enroll the
+  default DKMS signing certificate created on the first DKMS build (typically
+  `/var/lib/dkms/mok.pub` via `sudo mokutil --import /var/lib/dkms/mok.pub`,
+  then complete enrollment in MokManager on reboot). If you change the signing
+  key after installation, force a rebuild and reinstall before loading the
+  modules:
+
+  ```sh
+  VER="$(sed -n 's/^PACKAGE_VERSION="\([^"]*\)"/\1/p' dkms.conf)" &&
+    : "${VER:?failed to read PACKAGE_VERSION from dkms.conf}" &&
+    sudo dkms build -m nvdriver -v "$VER" --force -k "$(uname -r)" &&
+    sudo dkms install -m nvdriver -v "$VER" --force -k "$(uname -r)"
+  ```
+
+  See [docs/INSTALL.md](../../docs/INSTALL.md) for details.
 
 ## Migrating from `./install.sh` (do not mix install methods)
 
@@ -76,6 +90,15 @@ Clean up the temporary build directory afterwards:
   `./uninstall.sh`.
 
 ## Uninstall
+
+If you previously ran `sudo bash tools/bind_dev_nodes.sh --bind`, unmount those
+manual device aliases from the source checkout before removing the package:
+
+```sh
+sudo bash tools/bind_dev_nodes.sh --unbind
+```
+
+Then remove the package:
 
 ```sh
 sudo dnf remove nvdriver-dkms

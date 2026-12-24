@@ -101,12 +101,18 @@ class FedoraPackagingTests(unittest.TestCase):
         }
         self.assertIn("systemd-rpm-macros", build_requires)
 
-        requires = {
+        requires_list = [
             tok.strip(",")
             for line in spec_text.splitlines()
             if line.startswith("Requires:")
             for tok in line.split(":", 1)[1].split()
-        }
+        ]
+        self.assertEqual(
+            len(requires_list),
+            len(set(requires_list)),
+            f"duplicate Requires entries found: {requires_list}",
+        )
+        requires = set(requires_list)
         for dep in (
             "dkms",
             "gcc",
@@ -276,72 +282,265 @@ class FedoraPackagingTests(unittest.TestCase):
         dkms = _parse_kv_file((REPO_ROOT / "dkms.conf").read_text(encoding="utf-8"))
         version = dkms["PACKAGE_VERSION"].strip('"')
         spec_text = SPEC_PATH.read_text(encoding="utf-8")
-        scripts: dict[str, str] = {}
         for section in ("post", "preun"):
             script = _extract_spec_section(spec_text, section).replace("%{version}", version)
             proc = subprocess.run(["sh", "-n"], input=script, text=True, capture_output=True, check=False)
             self.assertEqual(proc.returncode, 0, f"%{section} syntax error: {proc.stderr}")
-            scripts[section] = script
 
         with tempfile.TemporaryDirectory() as td:
             bin_dir = Path(td) / "bin"
             bin_dir.mkdir()
+            state_dir = Path(td) / "dkms-state"
+            state_dir.mkdir()
             log_path = Path(td) / "dkms.log"
             fake_dkms = bin_dir / "dkms"
             fake_dkms.write_text(
                 "#!/bin/sh\n"
+                'set -eu\n'
+                f'STATE="{state_dir}"\n'
                 f'printf "%s\\n" "$*" >> "{log_path}"\n'
-                'if [ "$1" = status ]; then\n'
-                '  [ "${FAKE_DKMS_REGISTERED:-0}" = 1 ] && echo "nvdriver/${FAKE_VER}, 6.12.0, x86_64: installed"\n'
-                "  exit 0\n"
-                "fi\n"
-                'if [ "$1" = add ] && [ "${FAKE_DKMS_ADD_FAIL:-0}" = 1 ]; then exit 1; fi\n'
+                'cmd="$1"; shift\n'
+                'ver=""\n'
+                'while [ $# -gt 0 ]; do\n'
+                '  case "$1" in\n'
+                '    -v) ver="$2"; shift 2 ;;\n'
+                '    *) shift ;;\n'
+                '  esac\n'
+                'done\n'
+                'case "$cmd" in\n'
+                '  status)\n'
+                '    if [ "${FAKE_HIDE_STATUS:-0}" = 1 ]; then exit 0; fi\n'
+                '    if [ -n "$ver" ] && [ -f "$STATE/reg-$ver" ]; then\n'
+                '      st="added"\n'
+                '      [ -f "$STATE/inst-$ver" ] && st="installed"\n'
+                '      echo "nvdriver/$ver, 6.12.0, x86_64: $st"\n'
+                '    fi\n'
+                '    exit 0\n'
+                '    ;;\n'
+                '  add)\n'
+                '    [ "${FAKE_DKMS_ADD_FAIL:-0}" = 1 ] && exit 1\n'
+                '    [ -f "$STATE/reg-$ver" ] && exit 3\n'
+                '    : > "$STATE/reg-$ver"\n'
+                '    exit 0\n'
+                '    ;;\n'
+                '  build)\n'
+                '    [ "${FAKE_DKMS_BUILD_FAIL:-0}" = 1 ] && exit 1\n'
+                '    : > "$STATE/built-$ver"\n'
+                '    exit 0\n'
+                '    ;;\n'
+                '  install)\n'
+                '    [ "${FAKE_DKMS_INSTALL_FAIL:-0}" = 1 ] && exit 1\n'
+                '    : > "$STATE/inst-$ver"\n'
+                '    exit 0\n'
+                '    ;;\n'
+                '  remove)\n'
+                '    [ "${FAKE_DKMS_REMOVE_FAIL:-0}" = 1 ] && exit 1\n'
+                '    rm -f "$STATE/reg-$ver" "$STATE/built-$ver" "$STATE/inst-$ver"\n'
+                '    exit 0\n'
+                '    ;;\n'
+                'esac\n'
                 "exit 0\n",
                 encoding="utf-8",
             )
             fake_dkms.chmod(0o755)
-            base_env = dict(os.environ, PATH=f"{bin_dir}:{os.defpath}", FAKE_VER=version)
+            base_env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', os.defpath)}")
 
-            # Fresh install: runs dkms add (without proceeding if add fails).
-            log_path.write_text("", encoding="utf-8")
-            env_add_fail = dict(base_env, FAKE_DKMS_ADD_FAIL="1")
+            fake_headers = Path(td) / "headers-present"
+            fake_headers.mkdir()
+            missing_headers = Path(td) / "headers-missing"
+
+            def render(section: str, ver: str, *, headers_dir: Path = fake_headers) -> str:
+                return (
+                    _extract_spec_section(spec_text, section)
+                    .replace("%{version}", ver)
+                    .replace("/var/lib/dkms/nvdriver", str(state_dir))
+                    .replace("/lib/modules/${kver}/build", str(headers_dir))
+                )
+
+            def reset_state() -> None:
+                for p in state_dir.iterdir():
+                    p.unlink()
+                log_path.write_text("", encoding="utf-8")
+
+            # 1) Fresh install: happy path (no --force, no marker).
+            reset_state()
+            res_ok = subprocess.run(
+                ["sh", "-c", render("post", version), "_", "1"],
+                env=base_env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            calls_ok = log_path.read_text(encoding="utf-8")
+            self.assertIn(f"add -m nvdriver -v {version}", calls_ok)
+            self.assertIn(f"build -m nvdriver -v {version}", calls_ok)
+            self.assertIn(f"install -m nvdriver -v {version}", calls_ok)
+            self.assertNotIn("--force", calls_ok)
+            self.assertFalse((state_dir / ".rpm_upgrade_keep").exists())
+
+            # 2) Fresh install: dkms add failure warns, clears stale marker, skips build.
+            reset_state()
+            (state_dir / ".rpm_upgrade_keep").write_text("replace:9.9.9\n", encoding="utf-8")
             res = subprocess.run(
-                ["sh", "-c", scripts["post"], "_", "1"],
-                env=env_add_fail, capture_output=True, text=True, check=False,
+                ["sh", "-c", render("post", version), "_", "1"],
+                env=dict(base_env, FAKE_DKMS_ADD_FAIL="1"),
+                capture_output=True, text=True, check=False,
             )
             self.assertEqual(res.returncode, 0)
             self.assertIn("dkms add failed", res.stderr)
             calls = log_path.read_text(encoding="utf-8")
             self.assertIn(f"add -m nvdriver -v {version}", calls)
             self.assertNotIn("build", calls)
+            self.assertFalse((state_dir / ".rpm_upgrade_keep").exists())
 
-            # %preun runs dkms remove --rpm_safe_upgrade on BOTH $1=0 and $1=1 when registered.
-            for arg in ("0", "1"):
-                log_path.write_text("", encoding="utf-8")
-                env_reg = dict(base_env, FAKE_DKMS_REGISTERED="1")
-                res = subprocess.run(
-                    ["sh", "-c", scripts["preun"], "_", arg],
-                    env=env_reg, capture_output=True, text=True, check=False,
-                )
-                self.assertEqual(res.returncode, 0)
-                self.assertIn(
-                    f"remove -m nvdriver -v {version} --all --rpm_safe_upgrade",
-                    log_path.read_text(encoding="utf-8"),
-                )
+            # 3) Same-version release upgrade (RPM order: new %post 2 -> old %preun 1),
+            # including when dkms status misses it and dkms add exits 3.
+            for hide_status in ("0", "1"):
+                with self.subTest(release_upgrade_hide_status=hide_status):
+                    reset_state()
+                    (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
+                    (state_dir / f"inst-{version}").write_text("", encoding="utf-8")
+                    env = dict(base_env, FAKE_HIDE_STATUS=hide_status)
+                    post_res = subprocess.run(
+                        ["sh", "-c", render("post", version), "_", "2"],
+                        env=env, capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(post_res.returncode, 0, post_res.stderr)
+                    preun_res = subprocess.run(
+                        ["sh", "-c", render("preun", version), "_", "1"],
+                        env=base_env, capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(preun_res.returncode, 0, preun_res.stderr)
+                    self.assertTrue((state_dir / f"reg-{version}").exists())
+                    self.assertTrue((state_dir / f"inst-{version}").exists())
+                    self.assertFalse((state_dir / ".rpm_upgrade_keep").exists())
+                    calls = log_path.read_text(encoding="utf-8")
+                    self.assertNotIn("remove ", calls)
+                    if hide_status == "1":
+                        self.assertIn(f"add -m nvdriver -v {version}", calls)
+                    else:
+                        self.assertNotIn("add -m nvdriver", calls)
+                    self.assertIn(f"build --force -m nvdriver -v {version}", calls)
+                    self.assertIn(f"install --force -m nvdriver -v {version}", calls)
 
-            # %post on release bump ($1=2) uses --force when kernel headers exist.
-            kver = subprocess.check_output(["uname", "-r"], text=True).strip()
-            if Path(f"/lib/modules/{kver}/build").is_dir():
-                log_path.write_text("", encoding="utf-8")
-                env_reg = dict(base_env, FAKE_DKMS_REGISTERED="1")
-                res = subprocess.run(
-                    ["sh", "-c", scripts["post"], "_", "2"],
-                    env=env_reg, capture_output=True, text=True, check=False,
-                )
-                self.assertEqual(res.returncode, 0)
-                calls = log_path.read_text(encoding="utf-8")
-                self.assertIn(f"build --force -m nvdriver -v {version}", calls)
-                self.assertIn(f"install --force -m nvdriver -v {version}", calls)
+            # 4) Same-version release upgrade with build failure, install failure, or missing headers
+            # keeps registration via keep:%{version} without a "preserving DKMS version" warning.
+            for label, extra_env, hdr_dir in (
+                ("build_fail", {"FAKE_DKMS_BUILD_FAIL": "1"}, fake_headers),
+                ("install_fail", {"FAKE_DKMS_INSTALL_FAIL": "1"}, fake_headers),
+                ("missing_headers", {}, missing_headers),
+            ):
+                with self.subTest(release_upgrade_keep=label):
+                    reset_state()
+                    (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
+                    (state_dir / f"inst-{version}").write_text("", encoding="utf-8")
+                    post_res = subprocess.run(
+                        ["sh", "-c", render("post", version, headers_dir=hdr_dir), "_", "2"],
+                        env={**base_env, **extra_env}, capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(post_res.returncode, 0, post_res.stderr)
+                    self.assertEqual(
+                        (state_dir / ".rpm_upgrade_keep").read_text(encoding="utf-8").strip(),
+                        f"keep:{version}",
+                    )
+                    preun_res = subprocess.run(
+                        ["sh", "-c", render("preun", version), "_", "1"],
+                        env=base_env, capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(preun_res.returncode, 0, preun_res.stderr)
+                    self.assertNotIn("preserving DKMS version", preun_res.stderr)
+                    self.assertTrue((state_dir / f"reg-{version}").exists())
+                    self.assertTrue((state_dir / f"inst-{version}").exists())
+                    self.assertFalse((state_dir / ".rpm_upgrade_keep").exists())
+
+            # 5) Version-changing upgrade (0.4.0 -> 9.9.9): removes old only if new built/installed.
+            reset_state()
+            (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
+            (state_dir / f"inst-{version}").write_text("", encoding="utf-8")
+            self.assertEqual(
+                subprocess.run(
+                    ["sh", "-c", render("post", "9.9.9"), "_", "2"],
+                    env=base_env, capture_output=True, text=True, check=False,
+                ).returncode,
+                0,
+            )
+            self.assertEqual(
+                subprocess.run(
+                    ["sh", "-c", render("preun", version), "_", "1"],
+                    env=base_env, capture_output=True, text=True, check=False,
+                ).returncode,
+                0,
+            )
+            self.assertFalse((state_dir / f"reg-{version}").exists())
+            self.assertTrue((state_dir / "reg-9.9.9").exists())
+            self.assertTrue((state_dir / "inst-9.9.9").exists())
+            self.assertFalse((state_dir / ".rpm_upgrade_keep").exists())
+
+            for label, prereg_new, extra_env, hdr_dir in (
+                ("build_fail", False, {"FAKE_DKMS_BUILD_FAIL": "1"}, fake_headers),
+                ("build_fail_prereg", True, {"FAKE_DKMS_BUILD_FAIL": "1"}, fake_headers),
+                ("missing_headers", False, {}, missing_headers),
+                ("stale_replace_add_fail", False, {"FAKE_DKMS_ADD_FAIL": "1"}, fake_headers),
+            ):
+                with self.subTest(version_upgrade_preserve=label):
+                    reset_state()
+                    (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
+                    (state_dir / f"inst-{version}").write_text("", encoding="utf-8")
+                    if prereg_new:
+                        (state_dir / "reg-9.9.9").write_text("", encoding="utf-8")
+                    if label == "stale_replace_add_fail":
+                        (state_dir / ".rpm_upgrade_keep").write_text("replace:9.9.9\n", encoding="utf-8")
+                    self.assertEqual(
+                        subprocess.run(
+                            ["sh", "-c", render("post", "9.9.9", headers_dir=hdr_dir), "_", "2"],
+                            env={**base_env, **extra_env}, capture_output=True, text=True, check=False,
+                        ).returncode,
+                        0,
+                    )
+                    preun_fail = subprocess.run(
+                        ["sh", "-c", render("preun", version), "_", "1"],
+                        env=base_env, capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(preun_fail.returncode, 0)
+                    self.assertIn(f"preserving DKMS version {version}", preun_fail.stderr)
+                    self.assertTrue((state_dir / f"reg-{version}").exists())
+                    self.assertTrue((state_dir / f"inst-{version}").exists())
+                    self.assertFalse((state_dir / ".rpm_upgrade_keep").exists())
+
+            # 6) Truncated/corrupt "replace:" marker preserves old version instead of removing it.
+            reset_state()
+            (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
+            (state_dir / ".rpm_upgrade_keep").write_text("replace:\n", encoding="utf-8")
+            res_corrupt = subprocess.run(
+                ["sh", "-c", render("preun", version), "_", "1"],
+                env=base_env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_corrupt.returncode, 0)
+            self.assertIn(f"preserving DKMS version {version}", res_corrupt.stderr)
+            self.assertTrue((state_dir / f"reg-{version}").exists())
+            self.assertFalse((state_dir / ".rpm_upgrade_keep").exists())
+
+            # 7) Final erase ($1=0) clears leftover marker, removes registration, and warns on remove failure.
+            reset_state()
+            (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
+            (state_dir / f"inst-{version}").write_text("", encoding="utf-8")
+            (state_dir / ".rpm_upgrade_keep").write_text(f"keep:{version}\n", encoding="utf-8")
+            res_erase = subprocess.run(
+                ["sh", "-c", render("preun", version), "_", "0"],
+                env=base_env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_erase.returncode, 0)
+            self.assertFalse((state_dir / f"reg-{version}").exists())
+            self.assertFalse((state_dir / f"inst-{version}").exists())
+            self.assertFalse((state_dir / ".rpm_upgrade_keep").exists())
+
+            reset_state()
+            (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
+            res_erase_fail = subprocess.run(
+                ["sh", "-c", render("preun", version), "_", "0"],
+                env=dict(base_env, FAKE_DKMS_REMOVE_FAIL="1"),
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_erase_fail.returncode, 0)
+            self.assertIn("warning: dkms remove", res_erase_fail.stderr)
 
     def test_readme_uses_isolated_build_dir_and_valid_sh(self) -> None:
         readme = (FEDORA_DIR / "README.md").read_text(encoding="utf-8")
