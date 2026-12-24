@@ -482,6 +482,33 @@ def _is_generic_param_open(masked: str, idx: int) -> bool:
     )
 
 
+def _is_for_lifetime_binder(masked: str, idx: int) -> bool:
+    """Return True if `masked[idx:]` after `for` is a `for<...>` lifetime binder (not a loop)."""
+    n = len(masked)
+    p = idx
+    while p < n and masked[p].isspace():
+        p += 1
+    if p >= n or masked[p] != "<":
+        return False
+    depth = 1
+    q = p + 1
+    while q < n and depth > 0:
+        ch = masked[q]
+        if ch == "[":
+            q = _find_matching_delim(masked, q, "[", "]") + 1
+            continue
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+        q += 1
+    if depth != 0:
+        return False
+    while q < n and masked[q].isspace():
+        q += 1
+    return not masked.startswith("::", q)
+
+
 def _find_annotated_item_end(
     masked: str, start: int, *, in_generic_param: bool = False
 ) -> int:
@@ -508,16 +535,8 @@ def _find_annotated_item_end(
     m_head = _IDENT_RE.match(masked, head_start)
     head_kw = m_head.group(0) if (not is_item and m_head is not None) else None
     is_control_flow = head_kw in {"if", "while", "match", "for"}
-    if head_kw == "for" and m_head is not None:
-        p = m_head.end()
-        while p < n and masked[p].isspace():
-            p += 1
-        if p < n and masked[p] == "<":
-            q = p + 1
-            while q < n and masked[q].isspace():
-                q += 1
-            if q < n and masked[q] == "'":
-                is_control_flow = False
+    if head_kw == "for" and m_head is not None and _is_for_lifetime_binder(masked, m_head.end()):
+        is_control_flow = False
     in_pattern = is_control_flow and head_kw == "for"
     prev_starts_expr = is_control_flow and head_kw in {"if", "while", "match"}
     prev_was_colon2 = False
@@ -869,11 +888,12 @@ _TYPE_MODIFIER_KEYWORDS = frozenset(
 )
 
 
-def _is_non_ref_as_cast(prod: str, idx: int) -> bool:
-    """Return True if `prod[idx:]` starts an `as <Type>` cast chain whose final type is non-ref."""
+def _scan_as_cast_chain(prod: str, idx: int) -> tuple[int, bool | None]:
+    """Scan contiguous `as <Type>` casts from `idx`, returning `(end, last_is_ref_or_none)`."""
     n = len(prod)
     p = idx
     last_type = ""
+    last_end = idx
     while True:
         while p < n and prod[p].isspace():
             p += 1
@@ -904,7 +924,7 @@ def _is_non_ref_as_cast(prod: str, idx: int) -> bool:
                 p += 2
                 seen_atom = False
                 continue
-            if ch in ";,}{=!|^+-%?.":
+            if ch in ";,)]}>={=!|^+-%?.":
                 break
             if ch == "/" and nxt != "*":
                 break
@@ -922,16 +942,18 @@ def _is_non_ref_as_cast(prod: str, idx: int) -> bool:
                 p = end_tok
                 continue
             p += 1
-        last_type = prod[type_start:p].strip()
-        if not last_type:
-            return False
+        type_text = prod[type_start:p].strip()
+        if not type_text:
+            break
+        last_type = type_text
+        last_end = p
     if not last_type:
-        return False
+        return idx, None
     while last_type.startswith("(") and last_type.endswith(")"):
         if _find_matching_delim(last_type, 0, "(", ")") != len(last_type) - 1:
             break
         last_type = last_type[1:-1].strip()
-    return not last_type.startswith("&")
+    return last_end, last_type.startswith("&")
 
 
 def _iter_rhs_str_eq_spans(prod: str) -> list[tuple[int, int]]:
@@ -949,26 +971,29 @@ def _iter_rhs_str_eq_spans(prod: str) -> list[tuple[int, int]]:
             continue
         pos += len(closing)
         rem_parens = open_parens
-        while rem_parens > 0:
+        is_str_ref = True
+        rejected = False
+        while True:
             p = pos
             while p < n and prod[p].isspace():
                 p += 1
+            is_member_access = p < n and prod[p] == "." and not prod.startswith("..", p)
+            if p < n and (is_member_access or prod[p] in ("[", "(") or prod.startswith("::", p)):
+                rejected = True
+                break
+            cast_end, cast_is_ref = _scan_as_cast_chain(prod, p)
+            if cast_is_ref is not None:
+                pos = cast_end
+                is_str_ref = cast_is_ref
+                continue
+            if rem_parens == 0:
+                break
             if p >= n or prod[p] != ")":
+                rejected = True
                 break
             pos = p + 1
             rem_parens -= 1
-        if rem_parens > 0:
-            continue
-        after = pos
-        while after < n and prod[after].isspace():
-            after += 1
-        is_member_access = prod[after] == "." and not prod.startswith("..", after) if after < n else False
-        if after < n and (
-            is_member_access
-            or prod[after] in ("[", "(")
-            or prod.startswith("::", after)
-            or _is_non_ref_as_cast(prod, after)
-        ):
+        if rejected or not is_str_ref:
             continue
         spans.append((m.start(), pos))
     return spans

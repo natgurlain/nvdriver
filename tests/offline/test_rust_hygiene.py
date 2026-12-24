@@ -2571,6 +2571,27 @@ class RustHygieneTests(unittest.TestCase):
                 ");\n",
                 [(3, "from_le_bytes")],
             ),
+            (
+                "struct S(\n"
+                "    #[cfg(test)] for<> fn(),\n"
+                "    [u8; u32::from_le_bytes([1, 0, 0, 0]) as usize],\n"
+                ");\n",
+                [(3, "from_le_bytes")],
+            ),
+            (
+                "struct S(\n"
+                "    #[cfg(test)] for<#[cfg(test)] 'a> fn(&'a u8),\n"
+                "    [u8; u32::from_le_bytes([1, 0, 0, 0]) as usize],\n"
+                ");\n",
+                [(3, "from_le_bytes")],
+            ),
+            (
+                "struct S(\n"
+                "    for<#[cfg(test)] 'a> fn(&'a u8),\n"
+                "    [u8; u32::from_le_bytes([1, 0, 0, 0]) as usize],\n"
+                ");\n",
+                [(3, "from_le_bytes")],
+            ),
         ]
         for idx, (src, expected) in enumerate(fn_ptr_cases):
             with self.subTest(fn_ptr_case=idx):
@@ -2616,6 +2637,10 @@ class RustHygieneTests(unittest.TestCase):
             '    let _ = ptr == "abc" as *const str;\n'
             '    let _ = addr == ("abc") as *const str as *const u8 as usize;\n'
             '    let _ = addr == "abc" as *const str as *const u8 as usize & 0xff;\n'
+            '    let _ = n == ("abc" as &str).len();\n'
+            '    let _ = b == (b"abc" as &[u8])[0];\n'
+            '    let _ = addr == ("abc" as *const str as *const u8 as usize);\n'
+            '    let _ = addr == (("abc" as *const str) as *const u8) as usize;\n'
             "}\n"
         )
         self.assertEqual(hygiene.scan_source("src/nvidia/src/a.rs", neg_src, rule="banned"), [])
@@ -2632,12 +2657,17 @@ class RustHygieneTests(unittest.TestCase):
             '    let _ = s == "abc" as &str;\n'
             '    let _ = s == "abc" as &\'static str;\n'
             '    let _ = bs == b"abc" as &[u8];\n'
+            '    let _ = (s == "abc" as &str) as u8;\n'
+            '    let _ = (s == ("abc" as &str)) as u8;\n'
+            '    let _ = s == ("abc" as &str);\n'
+            '    let _ = bs == (b"abc" as &[u8]);\n'
+            '    let _ = s == (("abc" as &str) as &\'static str);\n'
             "}\n"
         )
         findings = hygiene.scan_source("src/nvidia/src/a.rs", pos_src, rule="banned")
         self.assertEqual(
             [(f.line, f.check) for f in findings],
-            [(ln, "str_eq") for ln in range(2, 12)],
+            [(ln, "str_eq") for ln in range(2, 17)],
         )
 
     def test_multiline_block_safety_preceded_by_code_rejected(self):
