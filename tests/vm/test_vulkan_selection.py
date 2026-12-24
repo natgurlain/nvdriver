@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -23,8 +24,9 @@ class VulkanSelectionTests(unittest.TestCase):
             node.symlink_to(target)
         mock = Path(__file__).with_name("vulkan_selection_mock.c")
         wraps = ["open", "fstat", "stat", "ioctl", "close", "dlopen", "dlsym"]
+        cc = shlex.split(os.environ.get("CC", "cc")) or ["cc"]
         subprocess.run(
-            [os.environ.get("CC", "cc"), "-O2", "-Wall", "-Wextra", "-Werror", str(mock),
+            [*cc, "-O2", "-Wall", "-Wextra", "-Werror", str(mock),
              *(f"-Wl,--wrap={name}" for name in wraps), "-ldl", "-o", str(cls.probe)],
             check=True,
         )

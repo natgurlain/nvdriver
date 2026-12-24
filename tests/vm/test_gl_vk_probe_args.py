@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Argument handling of tools/ioctl_capture/desktop_gl_vk_probe.c, via --dry-run (opens no device)."""
 import os
+import shlex
 import subprocess
 import tempfile
 
@@ -15,7 +16,8 @@ def must(cond, msg):
 def main():
     with tempfile.TemporaryDirectory() as d:
         exe = os.path.join(d, "probe")
-        subprocess.run(["gcc", "-O0", "-Wall", "-Wextra", "-Werror", "-o", exe,
+        cc = shlex.split(os.environ.get("CC", "cc")) or ["cc"]
+        subprocess.run([*cc, "-O0", "-Wall", "-Wextra", "-Werror", "-o", exe,
                         os.path.join(ROOT, "tools/ioctl_capture/desktop_gl_vk_probe.c"), "-ldl"], check=True)
 
         def run(*a):

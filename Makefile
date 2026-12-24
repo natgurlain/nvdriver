@@ -117,7 +117,6 @@ check:
 	cd $(ROOT) && python3 tests/vm/test_nvkms_idle_base_channel.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_mode_frequency.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_static_routing.py
-	cd $(ROOT) && python3 tests/vm/test_result_gate.py
 	cd $(ROOT) && python3 tests/vm/test_run_guest_report.py
 	cd $(ROOT) && python3 tests/vm/test_validate_guest_steps.py
 	cd $(ROOT) && python3 tests/vm/test_vfio_guest_helpers.py

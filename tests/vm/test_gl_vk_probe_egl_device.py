@@ -3,6 +3,7 @@
 
 STUB_DEVICES lists the renderer of each EGL device, STUB_BAD the 1-based devices that read back wrong pixels."""
 import os
+import shlex
 import subprocess
 import tempfile
 
@@ -80,12 +81,13 @@ def main():
         for name, src in (("egl.c", EGL), ("gles.c", GLES), ("gbm.c", GBM)):
             with open(os.path.join(d, name), "w") as f:
                 f.write(src)
-        subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(d, "libEGL.so.1"), os.path.join(d, "egl.c")], check=True)
-        subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(d, "libGLESv2.so.2"), os.path.join(d, "gles.c"),
+        cc = shlex.split(os.environ.get("CC", "cc")) or ["cc"]
+        subprocess.run([*cc, "-shared", "-fPIC", "-o", os.path.join(d, "libEGL.so.1"), os.path.join(d, "egl.c")], check=True)
+        subprocess.run([*cc, "-shared", "-fPIC", "-o", os.path.join(d, "libGLESv2.so.2"), os.path.join(d, "gles.c"),
                         os.path.join(d, "libEGL.so.1"), "-Xlinker", "-rpath", "-Xlinker", d], check=True)
-        subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(d, "libgbm.so.1"), os.path.join(d, "gbm.c")], check=True)
+        subprocess.run([*cc, "-shared", "-fPIC", "-o", os.path.join(d, "libgbm.so.1"), os.path.join(d, "gbm.c")], check=True)
         exe = os.path.join(d, "probe")
-        subprocess.run(["gcc", "-O0", "-Wall", "-Wextra", "-Werror", "-o", exe,
+        subprocess.run([*cc, "-O0", "-Wall", "-Wextra", "-Werror", "-o", exe,
                         os.path.join(ROOT, "tools/ioctl_capture/desktop_gl_vk_probe.c"), "-ldl"], check=True)
 
         def run(devices, bad, *args):
