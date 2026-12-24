@@ -66,7 +66,8 @@ Clean up the temporary build directory afterwards:
   (completing MokManager enrollment on reboot) before loading the modules, or
   use the default DKMS signing certificate created on the first DKMS build
   (typically `/var/lib/dkms/mok.pub`). If headers were missing or the initial
-  build failed, install `kernel-devel` and run `sudo dkms autoinstall` first;
+  build failed, install `"kernel-devel-$(uname -r)"` (e.g.
+  `sudo dnf install "kernel-devel-$(uname -r)"`) and run `sudo dkms autoinstall` first;
   verify the build succeeded (`dkms status -m nvdriver`) and that the `.pub`
   certificate exists before running `sudo mokutil --import /var/lib/dkms/mok.pub`
   and completing MokManager enrollment on reboot. If you change the signing key
@@ -77,16 +78,24 @@ Clean up the temporary build directory afterwards:
   (
     VER="$(rpm -q --qf '%{VERSION}\n' nvdriver-dkms)" || exit 1
     found=0
-    for hdr in /lib/modules/*/build; do
-      [ -d "$hdr" ] || continue
+    missing=0
+    for kdir in /lib/modules/*; do
+      [ -d "$kdir" ] || continue
       found=1
-      kver="${hdr%/build}"
-      kver="${kver##*/}"
+      kver="${kdir##*/}"
+      if [ ! -d "${kdir}/build" ]; then
+        echo "Missing headers for kernel ${kver} (${kdir}/build); install kernel-devel-${kver}." >&2
+        missing=1
+        continue
+      fi
       sudo dkms build -m nvdriver -v "$VER" --force -k "$kver" &&
         sudo dkms install -m nvdriver -v "$VER" --force -k "$kver" || exit 1
     done
     if [ "$found" -eq 0 ]; then
-      echo "No /lib/modules/*/build headers found; install kernel-devel first." >&2
+      echo "No installed kernels found under /lib/modules/*." >&2
+      exit 1
+    fi
+    if [ "$missing" -ne 0 ]; then
       exit 1
     fi
   )

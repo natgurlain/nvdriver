@@ -678,6 +678,116 @@ class FedoraPackagingTests(unittest.TestCase):
             self.assertTrue((old_src / "dkms.conf").is_file())
             self.assertTrue((b_src / "dkms.conf").is_file())
 
+            # Backup failure in outgoing %preun (preserve_old=1) must exit nonzero.
+            reset_state()
+            (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
+            old_src.mkdir()
+            (old_src / "dkms.conf").write_text("ok\n", encoding="utf-8")
+            fail_cp_bin = Path(td) / "fail-cp-bin"
+            fail_cp_bin.mkdir()
+            fail_cp = fail_cp_bin / "cp"
+            fail_cp.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            fail_cp.chmod(0o755)
+            preun_backup_fail = subprocess.run(
+                ["sh", "-c", render("preun", version), "_", "1"],
+                env=dict(base_env, PATH=f"{fail_cp_bin}:{base_env['PATH']}"),
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(preun_backup_fail.returncode, 0)
+            self.assertIn("aborting pre-uninstall", preun_backup_fail.stderr)
+            self.assertTrue((state_dir / f"reg-{version}").exists())
+            self.assertTrue((old_src / "dkms.conf").is_file())
+            self.assertFalse((state_dir / ".retained-src" / version).exists())
+            self.assertEqual(list((state_dir / ".retained-src").glob(".tmp.*")), [])
+
+            # Failed record write during preserve_old=1 -> %postun restores sources while keeping
+            # .retained-src/<ver> when record file is unwritable -> subsequent erase discovers <ver>
+            # from .retained-src even without .rpm_retained_versions.
+            reset_state()
+            (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
+            old_src.mkdir()
+            (old_src / "dkms.conf").write_text("ok\n", encoding="utf-8")
+            retained_file_path = state_dir / ".rpm_retained_versions"
+            retained_file_path.mkdir()  # Force append redirection to fail (Is a directory).
+            subprocess.run(
+                ["sh", "-c", render("post", "9.9.9", headers_dir=missing_headers), "_", "2"],
+                env=base_env, capture_output=True, text=True, check=True,
+            )
+            preun_unrec = subprocess.run(
+                ["sh", "-c", render("preun", version), "_", "1"],
+                env=base_env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(preun_unrec.returncode, 0, preun_unrec.stderr)
+            self.assertIn("could not record retained version", preun_unrec.stderr)
+            shutil.rmtree(old_src)
+            postun_unrec = subprocess.run(
+                ["sh", "-c", render("postun", version), "_", "1"],
+                env=base_env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(postun_unrec.returncode, 0, postun_unrec.stderr)
+            self.assertTrue((old_src / "dkms.conf").is_file())
+            self.assertTrue((state_dir / ".retained-src" / version).is_dir())
+            self.assertIn("keeping", postun_unrec.stderr)
+            retained_file_path.rmdir()  # Remove directory; no record file exists at all.
+            (state_dir / "reg-9.9.9").write_text("", encoding="utf-8")
+            log_path.write_text("", encoding="utf-8")
+            erase_disc = subprocess.run(
+                ["sh", "-c", render("preun", "9.9.9"), "_", "0"],
+                env=base_env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(erase_disc.returncode, 0, erase_disc.stderr)
+            self.assertFalse((state_dir / f"reg-{version}").exists())
+            self.assertFalse((state_dir / "reg-9.9.9").exists())
+            self.assertFalse(old_src.exists())
+            self.assertFalse((state_dir / ".retained-src").exists())
+            disc_calls = log_path.read_text(encoding="utf-8")
+            self.assertEqual(disc_calls.count(f"remove -m nvdriver -v {version} --all"), 1)
+
+            # Deduplication when retained version exists in both record file and .retained-src,
+            # while ignoring dotfile staging dirs and symlinks, and clearing stale backup for %{version}.
+            reset_state()
+            (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
+            (state_dir / "reg-9.9.9").write_text("", encoding="utf-8")
+            old_src.mkdir()
+            (state_dir / ".retained-src" / version).mkdir(parents=True)
+            (state_dir / ".retained-src" / "9.9.9").mkdir()
+            (state_dir / ".retained-src" / f".tmp.{version}.12345").mkdir()
+            sym_target = Path(td) / "sym-target"
+            sym_target.mkdir()
+            (state_dir / ".retained-src" / "8.8.8").symlink_to(sym_target)
+            (state_dir / ".rpm_retained_versions").write_text(f"{version}\n{version}\n", encoding="utf-8")
+            log_path.write_text("", encoding="utf-8")
+            erase_dedup = subprocess.run(
+                ["sh", "-c", render("preun", "9.9.9"), "_", "0"],
+                env=base_env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(erase_dedup.returncode, 0, erase_dedup.stderr)
+            dedup_calls = log_path.read_text(encoding="utf-8")
+            self.assertEqual(dedup_calls.count(f"remove -m nvdriver -v {version} --all"), 1)
+            self.assertNotIn("remove -m nvdriver -v 8.8.8", dedup_calls)
+            self.assertFalse(old_src.exists())
+            self.assertFalse((state_dir / ".retained-src" / version).exists())
+            self.assertFalse((state_dir / ".retained-src" / "9.9.9").exists())
+            self.assertTrue((state_dir / ".retained-src" / f".tmp.{version}.12345").is_dir())
+            self.assertTrue((state_dir / ".retained-src" / "8.8.8").is_symlink())
+            self.assertFalse((state_dir / ".rpm_retained_versions").exists())
+
+            # Fallback discovery retry when only .retained-src/<ver> exists and dkms remove fails.
+            reset_state()
+            (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
+            (state_dir / "reg-9.9.9").write_text("", encoding="utf-8")
+            old_src.mkdir()
+            (state_dir / ".retained-src" / version).mkdir(parents=True)
+            erase_disc_fail = subprocess.run(
+                ["sh", "-c", render("preun", "9.9.9"), "_", "0"],
+                env=dict(base_env, FAKE_DKMS_REMOVE_FAIL="1"),
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(erase_disc_fail.returncode, 0)
+            self.assertTrue(old_src.is_dir())
+            self.assertTrue((state_dir / ".retained-src" / version).is_dir())
+            self.assertIn(version, (state_dir / ".rpm_retained_versions").read_text(encoding="utf-8").splitlines())
+
             # 8) Final erase ($1=0) clears leftover marker, removes registration, and warns on remove failure.
             reset_state()
             (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
@@ -708,6 +818,8 @@ class FedoraPackagingTests(unittest.TestCase):
         self.assertIn("dracut --regenerate-all --force", readme)
         self.assertIn("systemd-rpm-macros", readme)
         self.assertIn("rpm -q --qf '%{VERSION}\\n' nvdriver-dkms", readme)
+        self.assertIn("kernel-devel-$(uname -r)", readme)
+        self.assertIn("Missing headers for kernel", readme)
         self.assertIn("findmnt -rn -o TARGET,SOURCE | grep '^/dev/nvidia'", readme)
         self.assertNotIn("{SOURCES,SPECS}", readme)
         blocks = re.findall(r"```sh\n(.*?)```", readme, re.DOTALL)
@@ -717,6 +829,37 @@ class FedoraPackagingTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, f"README sh block {idx} failed sh -n: {proc.stderr}")
         for required in ("LICENSE", "dkms.conf", "install.sh", "Makefile", "Cargo.toml", "src", "kernel-open", "tools"):
             self.assertIn(required, blocks[0])
+
+        # Functional test of the key-rotation rebuild loop in README.md.
+        loop_block = next(b for b in blocks if "/lib/modules/*" in b)
+        with tempfile.TemporaryDirectory() as td:
+            mods_dir = Path(td) / "modules"
+            mods_dir.mkdir()
+            bin_dir = Path(td) / "bin"
+            bin_dir.mkdir()
+            log_path = Path(td) / "calls.log"
+            (bin_dir / "rpm").write_text("#!/bin/sh\necho 0.4.0\n", encoding="utf-8")
+            (bin_dir / "rpm").chmod(0o755)
+            (bin_dir / "sudo").write_text(
+                f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log_path}"\n', encoding="utf-8"
+            )
+            (bin_dir / "sudo").chmod(0o755)
+            env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', os.defpath)}")
+            rendered_loop = loop_block.replace("/lib/modules/*", f"{mods_dir}/*")
+
+            empty = subprocess.run(["sh", "-c", rendered_loop], env=env, capture_output=True, text=True, check=False)
+            self.assertNotEqual(empty.returncode, 0)
+            self.assertIn("No installed kernels found", empty.stderr)
+
+            (mods_dir / "6.12.1-ok" / "build").mkdir(parents=True)
+            (mods_dir / "6.12.2-missing").mkdir()
+            mixed = subprocess.run(["sh", "-c", rendered_loop], env=env, capture_output=True, text=True, check=False)
+            self.assertNotEqual(mixed.returncode, 0)
+            self.assertIn("Missing headers for kernel 6.12.2-missing", mixed.stderr)
+            calls = log_path.read_text(encoding="utf-8")
+            self.assertIn("dkms build -m nvdriver -v 0.4.0 --force -k 6.12.1-ok", calls)
+            self.assertIn("dkms install -m nvdriver -v 0.4.0 --force -k 6.12.1-ok", calls)
+            self.assertNotIn("6.12.2-missing", calls)
 
     def test_rpmspec_parse_if_available(self) -> None:
         rpmspec = shutil.which("rpmspec")
