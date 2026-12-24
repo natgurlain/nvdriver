@@ -300,10 +300,12 @@ class FedoraPackagingTests(unittest.TestCase):
                 f'STATE="{state_dir}"\n'
                 f'printf "%s\\n" "$*" >> "{log_path}"\n'
                 'cmd="$1"; shift\n'
-                'ver=""\n'
+                'ver="" kver="" archive=""\n'
                 'while [ $# -gt 0 ]; do\n'
                 '  case "$1" in\n'
                 '    -v) ver="$2"; shift 2 ;;\n'
+                '    -k) kver="$2"; shift 2 ;;\n'
+                '    --archive=*) archive="${1#*=}"; shift ;;\n'
                 '    *) shift ;;\n'
                 '  esac\n'
                 'done\n'
@@ -311,8 +313,12 @@ class FedoraPackagingTests(unittest.TestCase):
                 '  status)\n'
                 '    if [ "${FAKE_DKMS_STATUS_FAIL:-0}" = 1 ]; then exit 1; fi\n'
                 '    if [ "${FAKE_HIDE_STATUS:-0}" = 1 ]; then exit 0; fi\n'
-                '    if [ -n "${FAKE_EXTRA_INSTALLED:-}" ]; then\n'
-                '      printf "%s\\n" "$FAKE_EXTRA_INSTALLED"\n'
+                '    if [ -z "$ver" ]; then\n'
+                '      if [ -n "${FAKE_EXTRA_INSTALLED:-}" ]; then printf "%s\\n" "$FAKE_EXTRA_INSTALLED"; fi\n'
+                '      for inst in "$STATE"/inst-*; do\n'
+                '        [ -f "$inst" ] || continue\n'
+                '        echo "nvdriver/${inst##*/inst-}, $(uname -r), x86_64: installed"\n'
+                '      done\n'
                 '    fi\n'
                 '    if [ -n "$ver" ] && [ -f "$STATE/reg-$ver" ]; then\n'
                 '      st="added"\n'
@@ -327,13 +333,26 @@ class FedoraPackagingTests(unittest.TestCase):
                 '    : > "$STATE/reg-$ver"\n'
                 '    exit 0\n'
                 '    ;;\n'
+                '  mktarball)\n'
+                '    [ "${FAKE_BACKUP_FAIL:-0}" = 1 ] && exit 1\n'
+                '    echo "$ver/$kver" > "$archive"\n'
+                '    ;;\n'
+                '  ldtarball)\n'
+                '    [ "${FAKE_LOAD_FAIL:-0}" = 1 ] && exit 3\n'
+                '    cp "$archive" "$STATE/restored"\n'
+                '    echo "DKMS tree already contains: nvdriver/$(cut -d/ -f1 "$archive")" >&2\n'
+                '    exit 3\n'
+                '    ;;\n'
                 '  build)\n'
                 '    [ "${FAKE_DKMS_BUILD_FAIL:-0}" = 1 ] && exit 1\n'
                 '    : > "$STATE/built-$ver"\n'
                 '    exit 0\n'
                 '    ;;\n'
                 '  install)\n'
-                '    [ "${FAKE_DKMS_INSTALL_FAIL:-0}" = 1 ] && exit 1\n'
+                '    if [ "${FAKE_DKMS_INSTALL_FAIL:-0}" = 1 ] || [ "${FAIL_KERNEL:-}" = "$kver" ]; then\n'
+                '      rm -f "$STATE/inst-$ver"\n'
+                '      [ -f "$STATE/restored" ] && [ "$(cat "$STATE/restored")" = "$ver/$kver" ] || exit 1\n'
+                '    fi\n'
                 '    : > "$STATE/inst-$ver"\n'
                 '    exit 0\n'
                 '    ;;\n'
@@ -439,14 +458,17 @@ class FedoraPackagingTests(unittest.TestCase):
                     self.assertNotIn("remove ", calls)
                     if hide_status == "1":
                         self.assertIn(f"add -m nvdriver -v {version}", calls)
+                        self.assertNotIn("--force", calls)
                     else:
                         self.assertNotIn("add -m nvdriver", calls)
-                    self.assertIn(f"build --force -m nvdriver -v {version}", calls)
-                    self.assertIn(f"install --force -m nvdriver -v {version}", calls)
+                        self.assertIn(f"build --force -m nvdriver -v {version}", calls)
+                        self.assertIn(f"install --force -m nvdriver -v {version}", calls)
+                        self.assertFalse(list(state_dir.glob("rollback.*")))
 
             # 4) Same-version release upgrade with build failure, install failure, or missing headers
             # keeps registration via keep:%{version} without a "preserving DKMS version" warning.
             for label, extra_env, hdr_dir in (
+                ("backup_fail", {"FAKE_BACKUP_FAIL": "1"}, fake_headers),
                 ("build_fail", {"FAKE_DKMS_BUILD_FAIL": "1"}, fake_headers),
                 ("install_fail", {"FAKE_DKMS_INSTALL_FAIL": "1"}, fake_headers),
                 ("missing_headers", {}, missing_headers),
@@ -460,6 +482,11 @@ class FedoraPackagingTests(unittest.TestCase):
                         env={**base_env, **extra_env}, capture_output=True, text=True, check=False,
                     )
                     self.assertEqual(post_res.returncode, 0, post_res.stderr)
+                    if label == "backup_fail":
+                        self.assertNotIn("build --force", log_path.read_text(encoding="utf-8"))
+                    if label in ("build_fail", "install_fail"):
+                        self.assertTrue((state_dir / "restored").is_file())
+                    self.assertFalse(list(state_dir.glob("rollback.*")))
                     self.assertEqual(
                         (state_dir / ".rpm_upgrade_keep").read_text(encoding="utf-8").strip(),
                         f"keep:{version}",
@@ -795,12 +822,13 @@ class FedoraPackagingTests(unittest.TestCase):
                 env=dict(base_env, FAKE_DKMS_REMOVE_FAIL="1"),
                 capture_output=True, text=True, check=False,
             )
-            self.assertEqual(erase_disc_fail.returncode, 0)
+            self.assertNotEqual(erase_disc_fail.returncode, 0)
+            self.assertTrue((state_dir / "reg-9.9.9").exists())
             self.assertTrue(old_src.is_dir())
             self.assertTrue((state_dir / ".retained-src" / version).is_dir())
             self.assertIn(version, (state_dir / ".rpm_retained_versions").read_text(encoding="utf-8").splitlines())
 
-            # 8) Final erase ($1=0) clears leftover marker, removes registration, and warns on remove failure.
+            # 8) Final erase clears the marker and stops RPM if registration cleanup fails.
             reset_state()
             (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
             (state_dir / f"inst-{version}").write_text("", encoding="utf-8")
@@ -821,8 +849,9 @@ class FedoraPackagingTests(unittest.TestCase):
                 env=dict(base_env, FAKE_DKMS_REMOVE_FAIL="1"),
                 capture_output=True, text=True, check=False,
             )
-            self.assertEqual(res_erase_fail.returncode, 0)
-            self.assertIn("warning: dkms remove", res_erase_fail.stderr)
+            self.assertNotEqual(res_erase_fail.returncode, 0)
+            self.assertIn("dkms remove", res_erase_fail.stderr)
+            self.assertTrue((state_dir / f"reg-{version}").exists())
 
             # 9) Multi-kernel upgrade (A -> B): build/install B for extra installed kernel K2 too.
             running_kver = subprocess.run(["uname", "-r"], capture_output=True, text=True, check=True).stdout.strip()
@@ -830,6 +859,32 @@ class FedoraPackagingTests(unittest.TestCase):
             (mods_root / running_kver / "build").mkdir(parents=True)
             (mods_root / "6.12.99-extra" / "build").mkdir(parents=True)
             extra_status = f"nvdriver/{version}, 6.12.99-extra, x86_64: installed"
+
+            for load_fail in ("0", "1"):
+                with self.subTest(extra_kernel_rollback_failure=load_fail):
+                    reset_state()
+                    (state_dir / f"reg-{version}").touch()
+                    (state_dir / f"inst-{version}").touch()
+                    res = subprocess.run(
+                        ["sh", "-c", render("post", version, modules_root=mods_root), "_", "2"],
+                        env=dict(base_env, FAKE_EXTRA_INSTALLED=extra_status,
+                                 FAIL_KERNEL="6.12.99-extra", FAKE_LOAD_FAIL=load_fail),
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertEqual((state_dir / ".rpm_upgrade_keep").read_text().strip(), f"keep:{version}")
+                    calls = log_path.read_text()
+                    self.assertEqual(calls.count(f"install --force -m nvdriver -v {version} -k {running_kver}"), 1)
+                    self.assertEqual(calls.count(f"install --force -m nvdriver -v {version} -k 6.12.99-extra"),
+                                     1 if load_fail == "1" else 2)
+                    archives = list(state_dir.glob("rollback.*/previous.tar.gz"))
+                    if load_fail == "1":
+                        self.assertEqual(len(archives), 1)
+                        self.assertIn(str(archives[0]), res.stderr)
+                        self.assertEqual(archives[0].read_text().strip(), f"{version}/6.12.99-extra")
+                    else:
+                        self.assertFalse(archives)
+                        self.assertEqual((state_dir / "restored").read_text().strip(), f"{version}/6.12.99-extra")
 
             reset_state()
             (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
@@ -876,6 +931,7 @@ class FedoraPackagingTests(unittest.TestCase):
                 ("bad_nf", {"FAKE_EXTRA_INSTALLED": f"nvdriver/{version}, 6.12.99-extra, odd, x86_64: installed"}),
                 ("space_kver", {"FAKE_EXTRA_INSTALLED": f"nvdriver/{version}, 6.12.5 bad, x86_64: installed"}),
                 ("glob_kver", {"FAKE_EXTRA_INSTALLED": f"nvdriver/{version}, 6.12.*, x86_64: installed"}),
+                ("unsafe_version", {"FAKE_EXTRA_INSTALLED": "nvdriver/../bad, 6.12.0, x86_64: installed"}),
             ):
                 with self.subTest(multi_kernel_preserve=label):
                     reset_state()
@@ -902,6 +958,7 @@ class FedoraPackagingTests(unittest.TestCase):
 
             # 10) Cleanup restores missing /usr/src/nvdriver-<rver> before dkms remove.
             reset_state()
+            b_src.mkdir()
             (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
             (state_dir / "reg-9.9.9").write_text("", encoding="utf-8")
             (state_dir / ".retained-src" / version).mkdir(parents=True)
@@ -929,7 +986,9 @@ class FedoraPackagingTests(unittest.TestCase):
                 env=dict(base_env, FAKE_DKMS_STATUS_FAIL="1"),
                 capture_output=True, text=True, check=False,
             )
-            self.assertEqual(erase_stat_fail.returncode, 0)
+            self.assertNotEqual(erase_stat_fail.returncode, 0)
+            self.assertTrue((state_dir / "reg-9.9.9").exists())
+            self.assertNotIn("remove ", log_path.read_text(encoding="utf-8"))
             self.assertIn("dkms status -m nvdriver", erase_stat_fail.stderr)
             self.assertTrue(old_src.is_dir())
             self.assertTrue((state_dir / ".retained-src" / version).is_dir())
@@ -945,7 +1004,9 @@ class FedoraPackagingTests(unittest.TestCase):
         self.assertIn("dkms add -m nvdriver", readme)
         self.assertIn("Missing headers for kernel", readme)
         self.assertIn("findmnt -rn -o TARGET,SOURCE | grep '^/dev/nvidia'", readme)
-        self.assertIn("--unbind --only", readme)
+        self.assertIn('status="$(sudo dkms status -m nvdriver -v "$VER")" || exit 1', readme)
+        self.assertIn("sudo umount -- /dev/nvidia0", readme)
+        self.assertNotIn("sudo bash tools/bind_dev_nodes.sh --unbind", readme)
         self.assertNotIn("{SOURCES,SPECS}", readme)
         blocks = re.findall(r"```sh\n(.*?)```", readme, re.DOTALL)
         self.assertTrue(blocks, "README.md should contain sh code blocks")

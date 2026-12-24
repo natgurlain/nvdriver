@@ -67,10 +67,13 @@ if command -v dkms >/dev/null 2>&1; then
     marker="${state_dir}/.rpm_upgrade_keep"
     rm -f "$marker"
     dkms_ready=1
-    if ! dkms status -m nvdriver -v "%{version}" 2>/dev/null | grep -q .; then
+    if ! registration="$(dkms status -m nvdriver -v "%{version}")"; then
+        echo "nvdriver-dkms: cannot determine registration; skipping build." >&2
+        dkms_ready=0
+    elif [ -z "$registration" ]; then
         add_rc=0
         dkms add -m nvdriver -v "%{version}" || add_rc=$?
-        if [ "$add_rc" -ne 0 ] && [ "$add_rc" -ne 3 ]; then
+        if [ "$add_rc" -ne 0 ]; then
             echo "nvdriver-dkms: dkms add failed (exit ${add_rc}); register manually with: dkms add -m nvdriver -v %{version}" >&2
             dkms_ready=0
         fi
@@ -81,8 +84,7 @@ if command -v dkms >/dev/null 2>&1; then
             force_arg="--force"
         fi
         running_kver="$(uname -r)"
-        target_kvers="$running_kver"
-        seen_kvers=" ${running_kver} "
+        targets=""
         status_ok=1
         if [ "${1:-0}" -ge 2 ]; then
             status_out=""
@@ -92,64 +94,109 @@ if command -v dkms >/dev/null 2>&1; then
                 status_ok=0
                 echo "nvdriver-dkms: warning: dkms status -m nvdriver failed (exit ${status_rc}); keeping outgoing version." >&2
             elif [ -n "$status_out" ]; then
-                if ! extra_kvers="$(printf '%s\n' "$status_out" | LC_ALL=C awk -F',' '
+                if ! targets="$(printf '%s\n' "$status_out" | LC_ALL=C awk -F',' '
                     /: installed([[:space:]]|\(|$)/ {
-                        if (NF >= 3 && $1 ~ /\// && $3 ~ /: installed([[:space:]]|\(|$)/) {
+                        if (NF >= 3 && $1 ~ /^nvdriver\// && $3 ~ /: installed([[:space:]]|\(|$)/) {
+                            v = substr($1, 10)
                             k = $2
-                        } else if (NF >= 4 && $1 !~ /\// && $4 ~ /: installed([[:space:]]|\(|$)/) {
+                        } else if (NF >= 4 && $1 == "nvdriver" && $4 ~ /: installed([[:space:]]|\(|$)/) {
+                            v = $2
                             k = $3
                         } else {
                             bad = 1
                             next
                         }
                         gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
-                        if (k == "" || k == "." || k == ".." || k ~ /^-/ || k ~ /[^A-Za-z0-9._+~^-]/) {
+                        gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+                        if (!valid(k) || !valid(v) || (k in seen && seen[k] != v)) {
                             bad = 1
                             next
                         }
-                        print k
+                        if (!(k in seen)) print k ":" v
+                        seen[k] = v
                     }
+                    function valid(s) { return s != "" && s != "." && s != ".." && s !~ /^-/ && s !~ /[^A-Za-z0-9._+~^-]/ }
                     END { exit bad + 0 }
                 ')"; then
                     status_ok=0
                     echo "nvdriver-dkms: warning: could not parse dkms status -m nvdriver output; keeping outgoing version." >&2
-                else
-                    for extra_kver in $extra_kvers; do
-                        case "$seen_kvers" in
-                            *" $extra_kver "*) continue ;;
-                        esac
-                        seen_kvers="${seen_kvers}${extra_kver} "
-                        target_kvers="${target_kvers} ${extra_kver}"
-                    done
                 fi
             fi
         fi
+        restore_previous() {
+            if [ -n "$backup" ]; then
+                # DKMS 3.2.2 imports the binaries, then tries to add the existing registration.
+                rc=0
+                output="$(LC_ALL=C dkms ldtarball --force --archive="$backup" 2>&1)" || rc=$?
+                case "$rc:$output" in
+                    0:*|3:*"DKMS tree already contains: nvdriver/$previous"*) ;;
+                    *) echo "$output" >&2; return 1 ;;
+                esac
+            fi
+            # A failed build never reached install. Leave the installed files alone.
+            [ "$install_attempted" -eq 0 ] || dkms install --force -m nvdriver -v "$previous" -k "$kver"
+        }
         all_ok=1
-        for kver in $target_kvers; do
+        running_seen=0
+        for target in $targets "$running_kver:"; do
+            [ "$status_ok" -eq 1 ] || break
+            kver="${target%%:*}"
+            previous="${target#*:}"
+            if [ "$kver" = "$running_kver" ]; then
+                [ "$running_seen" -eq 0 ] || continue
+                running_seen=1
+            fi
             if [ -d "/lib/modules/${kver}/build" ]; then
-                if ! dkms build $force_arg -m nvdriver -v "%{version}" -k "${kver}" || \
-                   ! dkms install $force_arg -m nvdriver -v "%{version}" -k "${kver}"; then
+                backup=""
+                # A forced build replaces the old binary cache even before installation.
+                if [ "$previous" = "%{version}" ]; then
+                    if ! mkdir -p "$state_dir" || ! tmp="$(mktemp -d "$state_dir/rollback.XXXXXXXX")"; then
+                        all_ok=0
+                        echo "nvdriver-dkms: cannot create rollback directory; skipping ${kver}." >&2
+                        continue
+                    fi
+                    backup="$tmp/previous.tar.gz"
+                    if ! dkms mktarball --binaries-only -m nvdriver -v "$previous" -k "$kver" --archive="$backup" || [ ! -s "$backup" ]; then
+                        all_ok=0
+                        echo "nvdriver-dkms: cannot back up installed modules; skipping ${kver}." >&2
+                        rm -f "$backup"
+                        rmdir "$tmp"
+                        continue
+                    fi
+                fi
+                install_attempted=0
+                if ! { dkms build $force_arg -m nvdriver -v "%{version}" -k "${kver}" &&
+                       install_attempted=1 &&
+                       dkms install $force_arg -m nvdriver -v "%{version}" -k "${kver}"; }; then
                     all_ok=0
                     echo "nvdriver-dkms: DKMS build/install for kernel ${kver} did not complete." >&2
+                    if [ -n "$previous" ] && ! restore_previous; then
+                        echo "nvdriver-dkms: rollback of ${previous} on ${kver} failed. Repair before reboot.${backup:+ Backup: $backup}" >&2
+                        continue
+                    fi
                     echo "nvdriver-dkms: ensure kernel-devel-${kver} and the pinned Rust toolchain in root's environment are installed, then run: dkms autoinstall" >&2
+                fi
+                if [ -n "$backup" ]; then
+                    rm -f "$backup"
+                    rmdir "$tmp"
                 fi
             else
                 all_ok=0
                 echo "nvdriver-dkms: kernel headers missing for ${kver}; install kernel-devel-${kver} and run: dkms autoinstall" >&2
             fi
         done
-        if [ "${1:-0}" -ge 2 ]; then
-            marker_val="keep:%{version}"
-            if [ "$all_ok" -eq 1 ] && [ "$status_ok" -eq 1 ]; then
-                marker_val="replace:%{version}"
-            fi
-            tmp_marker="${marker}.tmp.$$"
-            if ! mkdir -p "$state_dir" || \
-               ! printf '%s\n' "$marker_val" > "$tmp_marker" || \
-               ! mv -f "$tmp_marker" "$marker"; then
-                rm -f "$tmp_marker" "$marker"
-                echo "nvdriver-dkms: warning: could not write upgrade marker ${marker}." >&2
-            fi
+    fi
+    if [ "${1:-0}" -ge 2 ]; then
+        marker_val="keep:%{version}"
+        if [ "$dkms_ready" -eq 1 ] && [ "$all_ok" -eq 1 ] && [ "$status_ok" -eq 1 ]; then
+            marker_val="replace:%{version}"
+        fi
+        tmp_marker="${marker}.tmp.$$"
+        if ! mkdir -p "$state_dir" || \
+           ! printf '%s\n' "$marker_val" > "$tmp_marker" || \
+           ! mv -f "$tmp_marker" "$marker"; then
+            rm -f "$tmp_marker" "$marker"
+            echo "nvdriver-dkms: warning: could not write upgrade marker ${marker}." >&2
         fi
     fi
 fi
@@ -306,11 +353,19 @@ if command -v dkms >/dev/null 2>&1; then
         fi
         rmdir "$retained_src" "$state_dir" 2>/dev/null || :
     fi
-    if [ "$do_remove" -eq 1 ] && dkms status -m nvdriver -v "%{version}" 2>/dev/null | grep -q .; then
-        if ! dkms remove -m nvdriver -v "%{version}" --all; then
-            echo "nvdriver-dkms: warning: dkms remove -m nvdriver -v %{version} --all failed; clean up DKMS state manually." >&2
+    if [ "$do_remove" -eq 1 ]; then
+        if ! current_status="$(dkms status -m nvdriver -v "%{version}")"; then
+            echo "nvdriver-dkms: dkms status -m nvdriver -v %{version} failed; keeping the package sources. Fix DKMS and retry removal." >&2
+            exit 1
+        fi
+        if [ -n "$current_status" ] && ! dkms remove -m nvdriver -v "%{version}" --all; then
+            echo "nvdriver-dkms: dkms remove -m nvdriver -v %{version} --all failed; keeping the package sources. Fix DKMS and retry removal." >&2
+            exit 1
         fi
     fi
+else
+    echo "nvdriver-dkms: dkms is missing; reinstall dkms and retry removal." >&2
+    exit 1
 fi
 
 %postun
