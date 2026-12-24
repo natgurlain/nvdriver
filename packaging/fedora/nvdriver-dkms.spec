@@ -63,7 +63,7 @@ install -D -m 0644 "%{SOURCE1}" "%{buildroot}%{_sysconfdir}/modprobe.d/nvdriver.
 
 %post
 if command -v dkms >/dev/null 2>&1; then
-    state_dir="/var/lib/dkms/nvdriver"
+    state_dir="/var/lib/nvdriver-dkms"
     marker="${state_dir}/.rpm_upgrade_keep"
     rm -f "$marker"
     dkms_ready=1
@@ -111,32 +111,142 @@ fi
 
 %preun
 if command -v dkms >/dev/null 2>&1; then
-    marker="/var/lib/dkms/nvdriver/.rpm_upgrade_keep"
+    state_dir="/var/lib/nvdriver-dkms"
+    marker="${state_dir}/.rpm_upgrade_keep"
+    retained_file="${state_dir}/.rpm_retained_versions"
+    retained_src="${state_dir}/.retained-src"
     marker_val=""
     if [ -f "$marker" ]; then
         marker_val="$(cat "$marker" 2>/dev/null || :)"
         rm -f "$marker"
     fi
     do_remove=0
+    clean_retained=0
+    preserve_old=0
+    new_ver=""
     if [ "${1:-0}" -eq 0 ]; then
         do_remove=1
+        clean_retained=1
     else
         case "$marker_val" in
-            "replace:%{version}"|"keep:%{version}")
-                : # Same-version release upgrade: new package already retains %{version}.
+            "keep:%{version}")
+                : # Same-version release upgrade did not finish building; keep %{version} and retained versions.
+                ;;
+            "replace:%{version}")
+                clean_retained=1
+                new_ver="%{version}"
                 ;;
             replace:?*)
                 do_remove=1
+                clean_retained=1
+                new_ver="${marker_val#replace:}"
                 ;;
             *)
-                echo "nvdriver-dkms: preserving DKMS version %{version} because the incoming package did not finish building/installing." >&2
+                preserve_old=1
                 ;;
         esac
+    fi
+    if [ "$preserve_old" -eq 1 ]; then
+        echo "nvdriver-dkms: preserving DKMS version %{version} because the incoming package did not finish building/installing." >&2
+        if dkms status -m nvdriver -v "%{version}" 2>/dev/null | grep -q . && \
+           [ -d "%{_usrsrc}/nvdriver-%{version}" ]; then
+            backup_dir="${retained_src}/%{version}"
+            backup_tmp="${backup_dir}.tmp.$$"
+            if mkdir -p "$retained_src" && \
+               rm -rf "$backup_tmp" && \
+               cp -a "%{_usrsrc}/nvdriver-%{version}" "$backup_tmp" && \
+               rm -rf "$backup_dir" && \
+               mv "$backup_tmp" "$backup_dir"; then
+                if ! [ -f "$retained_file" ] || ! grep -Fxq "%{version}" "$retained_file"; then
+                    if ! printf '%s\n' "%{version}" >> "$retained_file"; then
+                        echo "nvdriver-dkms: warning: could not record retained version %{version} in ${retained_file}." >&2
+                    fi
+                fi
+            else
+                rm -rf "$backup_tmp"
+                echo "nvdriver-dkms: warning: could not back up %{_usrsrc}/nvdriver-%{version}; DKMS registration %{version} may break when RPM removes that directory." >&2
+            fi
+        fi
+    fi
+    if [ "$clean_retained" -eq 1 ] && [ -f "$retained_file" ]; then
+        retained_tmp="${retained_file}.tmp.$$"
+        retained_write_err=0
+        if ! : > "$retained_tmp"; then
+            retained_write_err=1
+            echo "nvdriver-dkms: warning: could not create ${retained_tmp}; keeping ${retained_file}." >&2
+        else
+            while IFS= read -r rver || [ -n "$rver" ]; do
+                if ! (LC_ALL=C; case "$rver" in ""|.|..|-*|*[!A-Za-z0-9._+~^-]*) exit 1 ;; esac); then
+                    continue
+                fi
+                if [ "$rver" = "%{version}" ] || [ "$rver" = "$new_ver" ]; then
+                    continue
+                fi
+                if dkms status -m nvdriver -v "$rver" 2>/dev/null | grep -q .; then
+                    if ! dkms remove -m nvdriver -v "$rver" --all; then
+                        echo "nvdriver-dkms: warning: dkms remove -m nvdriver -v ${rver} --all failed; keeping source tree for retry." >&2
+                        if ! printf '%s\n' "$rver" >> "$retained_tmp"; then
+                            retained_write_err=1
+                        fi
+                        continue
+                    fi
+                fi
+                if ! rm -rf "%{_usrsrc}/nvdriver-${rver}" "${retained_src}/${rver}"; then
+                    echo "nvdriver-dkms: warning: could not delete retained sources for ${rver}; keeping record for retry." >&2
+                    if ! printf '%s\n' "$rver" >> "$retained_tmp"; then
+                        retained_write_err=1
+                    fi
+                fi
+            done < "$retained_file"
+            if [ "$retained_write_err" -ne 0 ]; then
+                rm -f "$retained_tmp"
+                echo "nvdriver-dkms: warning: failed updating ${retained_file}; keeping existing file for retry." >&2
+            elif [ -s "$retained_tmp" ]; then
+                if ! mv -f "$retained_tmp" "$retained_file"; then
+                    rm -f "$retained_tmp"
+                    echo "nvdriver-dkms: warning: could not replace ${retained_file}; keeping existing file for retry." >&2
+                fi
+            else
+                rm -f "$retained_tmp" "$retained_file"
+            fi
+        fi
+        rmdir "$retained_src" "$state_dir" 2>/dev/null || :
     fi
     if [ "$do_remove" -eq 1 ] && dkms status -m nvdriver -v "%{version}" 2>/dev/null | grep -q .; then
         if ! dkms remove -m nvdriver -v "%{version}" --all; then
             echo "nvdriver-dkms: warning: dkms remove -m nvdriver -v %{version} --all failed; clean up DKMS state manually." >&2
         fi
+    fi
+fi
+
+%postun
+if [ "${1:-0}" -ge 1 ]; then
+    state_dir="/var/lib/nvdriver-dkms"
+    retained_src="${state_dir}/.retained-src"
+    backup_dir="${retained_src}/%{version}"
+    dest_dir="%{_usrsrc}/nvdriver-%{version}"
+    if [ -d "$backup_dir" ]; then
+        if [ ! -e "$dest_dir" ]; then
+            restore_tmp="${dest_dir}.restore.$$"
+            if mkdir -p "%{_usrsrc}" && \
+               rm -rf "$restore_tmp" && \
+               cp -a "$backup_dir" "$restore_tmp" && \
+               mv "$restore_tmp" "$dest_dir"; then
+                rm -rf "$backup_dir"
+            else
+                rm -rf "$restore_tmp"
+                echo "nvdriver-dkms: warning: could not restore retained sources from ${backup_dir} to ${dest_dir}." >&2
+            fi
+        elif [ -d "$dest_dir" ] && [ ! -L "$dest_dir" ]; then
+            if cp -an "$backup_dir"/. "$dest_dir"/; then
+                rm -rf "$backup_dir"
+            else
+                echo "nvdriver-dkms: warning: could not overlay retained sources from ${backup_dir} into ${dest_dir}." >&2
+            fi
+        else
+            echo "nvdriver-dkms: warning: destination ${dest_dir} blocks restoring retained sources from ${backup_dir}." >&2
+        fi
+        rmdir "$retained_src" "$state_dir" 2>/dev/null || :
     fi
 fi
 

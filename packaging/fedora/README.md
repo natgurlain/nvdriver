@@ -60,20 +60,40 @@ Clean up the temporary build directory afterwards:
   `sudo bash tools/bind_dev_nodes.sh --bind` from the source checkout if you
   need `/dev/nvidia*` bind mounts.
 - If UEFI Secure Boot is enabled, `%post` builds and signs the modules during
-  `dnf install`. Configure your signing key in `/etc/dkms/framework.conf` (with
-  the key files readable by `root`) **before** installing the RPM, or enroll the
-  default DKMS signing certificate created on the first DKMS build (typically
-  `/var/lib/dkms/mok.pub` via `sudo mokutil --import /var/lib/dkms/mok.pub`,
-  then complete enrollment in MokManager on reboot). If you change the signing
-  key after installation, force a rebuild and reinstall before loading the
-  modules:
+  `dnf install`. Either configure your custom signing key in
+  `/etc/dkms/framework.conf` (with key files readable by `root`) **before**
+  installing the RPM **and** enroll that certificate with `mokutil --import`
+  (completing MokManager enrollment on reboot) before loading the modules, or
+  use the default DKMS signing certificate created on the first DKMS build
+  (typically `/var/lib/dkms/mok.pub`). If headers were missing or the initial
+  build failed, install `kernel-devel` and run `sudo dkms autoinstall` first;
+  verify the build succeeded (`dkms status -m nvdriver`) and that the `.pub`
+  certificate exists before running `sudo mokutil --import /var/lib/dkms/mok.pub`
+  and completing MokManager enrollment on reboot. If you change the signing key
+  after installation, force a rebuild and reinstall for **each** installed
+  kernel (including the running kernel) before loading the modules:
 
   ```sh
-  VER="$(sed -n 's/^PACKAGE_VERSION="\([^"]*\)"/\1/p' dkms.conf)" &&
-    : "${VER:?failed to read PACKAGE_VERSION from dkms.conf}" &&
-    sudo dkms build -m nvdriver -v "$VER" --force -k "$(uname -r)" &&
-    sudo dkms install -m nvdriver -v "$VER" --force -k "$(uname -r)"
+  (
+    VER="$(rpm -q --qf '%{VERSION}\n' nvdriver-dkms)" || exit 1
+    found=0
+    for hdr in /lib/modules/*/build; do
+      [ -d "$hdr" ] || continue
+      found=1
+      kver="${hdr%/build}"
+      kver="${kver##*/}"
+      sudo dkms build -m nvdriver -v "$VER" --force -k "$kver" &&
+        sudo dkms install -m nvdriver -v "$VER" --force -k "$kver" || exit 1
+    done
+    if [ "$found" -eq 0 ]; then
+      echo "No /lib/modules/*/build headers found; install kernel-devel first." >&2
+      exit 1
+    fi
+  )
   ```
+
+  (If a previous version-changing upgrade left an older DKMS version retained,
+  check `dkms status -m nvdriver` and substitute that version.)
 
   See [docs/INSTALL.md](../../docs/INSTALL.md) for details.
 
@@ -91,8 +111,12 @@ Clean up the temporary build directory afterwards:
 
 ## Uninstall
 
-If you previously ran `sudo bash tools/bind_dev_nodes.sh --bind`, unmount those
-manual device aliases from the source checkout before removing the package:
+If you previously ran `sudo bash tools/bind_dev_nodes.sh --bind`, inspect your
+current `/dev/nvidia*` mount sources first (for example with
+`findmnt -rn -o TARGET,SOURCE | grep '^/dev/nvidia'`), because
+`tools/bind_dev_nodes.sh --unbind` unmounts matching aliases without checking
+their source and could detach unrelated mounts. Once confirmed, run it from the
+source checkout before removing the package:
 
 ```sh
 sudo bash tools/bind_dev_nodes.sh --unbind

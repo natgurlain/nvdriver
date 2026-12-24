@@ -282,7 +282,7 @@ class FedoraPackagingTests(unittest.TestCase):
         dkms = _parse_kv_file((REPO_ROOT / "dkms.conf").read_text(encoding="utf-8"))
         version = dkms["PACKAGE_VERSION"].strip('"')
         spec_text = SPEC_PATH.read_text(encoding="utf-8")
-        for section in ("post", "preun"):
+        for section in ("post", "preun", "postun"):
             script = _extract_spec_section(spec_text, section).replace("%{version}", version)
             proc = subprocess.run(["sh", "-n"], input=script, text=True, capture_output=True, check=False)
             self.assertEqual(proc.returncode, 0, f"%{section} syntax error: {proc.stderr}")
@@ -348,18 +348,29 @@ class FedoraPackagingTests(unittest.TestCase):
             fake_headers = Path(td) / "headers-present"
             fake_headers.mkdir()
             missing_headers = Path(td) / "headers-missing"
+            usrsrc_dir = Path(td) / "usrsrc"
+            usrsrc_dir.mkdir()
 
             def render(section: str, ver: str, *, headers_dir: Path = fake_headers) -> str:
                 return (
                     _extract_spec_section(spec_text, section)
                     .replace("%{version}", ver)
-                    .replace("/var/lib/dkms/nvdriver", str(state_dir))
+                    .replace("/var/lib/nvdriver-dkms", str(state_dir))
+                    .replace("%{_usrsrc}", str(usrsrc_dir))
                     .replace("/lib/modules/${kver}/build", str(headers_dir))
                 )
 
             def reset_state() -> None:
                 for p in state_dir.iterdir():
-                    p.unlink()
+                    if p.is_dir():
+                        shutil.rmtree(p)
+                    else:
+                        p.unlink()
+                for p in usrsrc_dir.iterdir():
+                    if p.is_dir():
+                        shutil.rmtree(p)
+                    else:
+                        p.unlink()
                 log_path.write_text("", encoding="utf-8")
 
             # 1) Fresh install: happy path (no --force, no marker).
@@ -518,7 +529,156 @@ class FedoraPackagingTests(unittest.TestCase):
             self.assertTrue((state_dir / f"reg-{version}").exists())
             self.assertFalse((state_dir / ".rpm_upgrade_keep").exists())
 
-            # 7) Final erase ($1=0) clears leftover marker, removes registration, and warns on remove failure.
+            # 7) Retained-source survival + cleanup on erase/later upgrade.
+            reset_state()
+            (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
+            (state_dir / f"inst-{version}").write_text("", encoding="utf-8")
+            old_src = usrsrc_dir / f"nvdriver-{version}"
+            old_src.mkdir()
+            (old_src / "dkms.conf").write_text("ok\n", encoding="utf-8")
+            # A -> B missing headers: %post(2) B, %preun(1) A, RPM removes A's /usr/src, %postun(1) A.
+            self.assertEqual(
+                subprocess.run(
+                    ["sh", "-c", render("post", "9.9.9", headers_dir=missing_headers), "_", "2"],
+                    env=base_env, capture_output=True, text=True, check=False,
+                ).returncode,
+                0,
+            )
+            preun_ret = subprocess.run(
+                ["sh", "-c", render("preun", version), "_", "1"],
+                env=base_env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(preun_ret.returncode, 0, preun_ret.stderr)
+            shutil.rmtree(old_src)  # Simulate RPM erasing A's package-owned directory.
+            postun_ret = subprocess.run(
+                ["sh", "-c", render("postun", version), "_", "1"],
+                env=base_env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(postun_ret.returncode, 0, postun_ret.stderr)
+            self.assertTrue((old_src / "dkms.conf").is_file())
+            self.assertFalse((state_dir / ".retained-src").exists())
+            self.assertIn(version, (state_dir / ".rpm_retained_versions").read_text(encoding="utf-8").splitlines())
+
+            # Final erase of B ($1=0) removes both B and retained A + A's restored sources.
+            erase_b = subprocess.run(
+                ["sh", "-c", render("preun", "9.9.9"), "_", "0"],
+                env=base_env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(erase_b.returncode, 0, erase_b.stderr)
+            self.assertFalse((state_dir / f"reg-{version}").exists())
+            self.assertFalse((state_dir / "reg-9.9.9").exists())
+            self.assertFalse(old_src.exists())
+            self.assertFalse((state_dir / ".rpm_retained_versions").exists())
+
+            # If dkms remove fails for retained A, keep A recorded and its sources intact for retry.
+            (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
+            old_src.mkdir()
+            (old_src / "dkms.conf").write_text("ok\n", encoding="utf-8")
+            (state_dir / ".rpm_retained_versions").write_text(f"{version}\n", encoding="utf-8")
+            erase_ret_fail = subprocess.run(
+                ["sh", "-c", render("preun", "9.9.9"), "_", "0"],
+                env=dict(base_env, FAKE_DKMS_REMOVE_FAIL="1"),
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(erase_ret_fail.returncode, 0)
+            self.assertIn("keeping source tree for retry", erase_ret_fail.stderr)
+            self.assertTrue(old_src.is_dir())
+            self.assertIn(version, (state_dir / ".rpm_retained_versions").read_text(encoding="utf-8").splitlines())
+
+            # Subsequent successful upgrade B -> C (10.0.0) cleans up retained A as well.
+            (state_dir / "reg-9.9.9").write_text("", encoding="utf-8")
+            self.assertEqual(
+                subprocess.run(
+                    ["sh", "-c", render("post", "10.0.0"), "_", "2"],
+                    env=base_env, capture_output=True, text=True, check=False,
+                ).returncode,
+                0,
+            )
+            self.assertEqual(
+                subprocess.run(
+                    ["sh", "-c", render("preun", "9.9.9"), "_", "1"],
+                    env=base_env, capture_output=True, text=True, check=False,
+                ).returncode,
+                0,
+            )
+            self.assertFalse((state_dir / f"reg-{version}").exists())
+            self.assertFalse((state_dir / "reg-9.9.9").exists())
+            self.assertTrue((state_dir / "reg-10.0.0").exists())
+            self.assertFalse(old_src.exists())
+            self.assertFalse((state_dir / ".rpm_retained_versions").exists())
+
+            # Also verify %postun overlays missing files when an unowned file keeps old_src around.
+            reset_state()
+            (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
+            old_src.mkdir()
+            (old_src / "dkms.conf").write_text("ok\n", encoding="utf-8")
+            self.assertEqual(
+                subprocess.run(
+                    ["sh", "-c", render("post", "9.9.9", headers_dir=missing_headers), "_", "2"],
+                    env=base_env, capture_output=True, text=True, check=False,
+                ).returncode,
+                0,
+            )
+            self.assertEqual(
+                subprocess.run(
+                    ["sh", "-c", render("preun", version), "_", "1"],
+                    env=base_env, capture_output=True, text=True, check=False,
+                ).returncode,
+                0,
+            )
+            (old_src / "dkms.conf").unlink()
+            (old_src / "operator-note.txt").write_text("keep\n", encoding="utf-8")
+            postun_ov = subprocess.run(
+                ["sh", "-c", render("postun", version), "_", "1"],
+                env=base_env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(postun_ov.returncode, 0, postun_ov.stderr)
+            self.assertTrue((old_src / "dkms.conf").is_file())
+            self.assertEqual((old_src / "operator-note.txt").read_text(encoding="utf-8"), "keep\n")
+            self.assertFalse((state_dir / ".retained-src").exists())
+
+            # Successful B-1 -> B-2 release upgrade cleans up previously retained A without removing B.
+            (state_dir / "reg-9.9.9").write_text("", encoding="utf-8")
+            self.assertEqual(
+                subprocess.run(
+                    ["sh", "-c", render("post", "9.9.9"), "_", "2"],
+                    env=base_env, capture_output=True, text=True, check=False,
+                ).returncode,
+                0,
+            )
+            rel_clean = subprocess.run(
+                ["sh", "-c", render("preun", "9.9.9"), "_", "1"],
+                env=base_env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(rel_clean.returncode, 0, rel_clean.stderr)
+            self.assertFalse((state_dir / f"reg-{version}").exists())
+            self.assertTrue((state_dir / "reg-9.9.9").exists())
+            self.assertFalse(old_src.exists())
+            self.assertFalse((state_dir / ".rpm_retained_versions").exists())
+
+            # Chained failure: A -> B (failed, A retained) -> C (failed, B retained too).
+            reset_state()
+            (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
+            old_src.mkdir()
+            (old_src / "dkms.conf").write_text("A\n", encoding="utf-8")
+            b_src = usrsrc_dir / "nvdriver-9.9.9"
+            b_src.mkdir()
+            (b_src / "dkms.conf").write_text("B\n", encoding="utf-8")
+            subprocess.run(["sh", "-c", render("post", "9.9.9", headers_dir=missing_headers), "_", "2"], env=base_env, check=True)
+            subprocess.run(["sh", "-c", render("preun", version), "_", "1"], env=base_env, check=True)
+            shutil.rmtree(old_src)
+            subprocess.run(["sh", "-c", render("postun", version), "_", "1"], env=base_env, check=True)
+            (state_dir / "reg-9.9.9").write_text("", encoding="utf-8")
+            subprocess.run(["sh", "-c", render("post", "10.0.0", headers_dir=missing_headers), "_", "2"], env=base_env, check=True)
+            subprocess.run(["sh", "-c", render("preun", "9.9.9"), "_", "1"], env=base_env, check=True)
+            shutil.rmtree(b_src)
+            subprocess.run(["sh", "-c", render("postun", "9.9.9"), "_", "1"], env=base_env, check=True)
+            retained_lines = (state_dir / ".rpm_retained_versions").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(retained_lines, [version, "9.9.9"])
+            self.assertTrue((old_src / "dkms.conf").is_file())
+            self.assertTrue((b_src / "dkms.conf").is_file())
+
+            # 8) Final erase ($1=0) clears leftover marker, removes registration, and warns on remove failure.
             reset_state()
             (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
             (state_dir / f"inst-{version}").write_text("", encoding="utf-8")
@@ -547,6 +707,8 @@ class FedoraPackagingTests(unittest.TestCase):
         self.assertIn("mktemp -d", readme)
         self.assertIn("dracut --regenerate-all --force", readme)
         self.assertIn("systemd-rpm-macros", readme)
+        self.assertIn("rpm -q --qf '%{VERSION}\\n' nvdriver-dkms", readme)
+        self.assertIn("findmnt -rn -o TARGET,SOURCE | grep '^/dev/nvidia'", readme)
         self.assertNotIn("{SOURCES,SPECS}", readme)
         blocks = re.findall(r"```sh\n(.*?)```", readme, re.DOTALL)
         self.assertTrue(blocks, "README.md should contain sh code blocks")
