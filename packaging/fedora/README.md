@@ -1,0 +1,87 @@
+# Fedora / Nobara / RHEL DKMS Packaging (`nvdriver-dkms`)
+
+Builds a local DKMS RPM (or SRPM for Fedora COPR) for `nvidia_rs`,
+`nvidia_rs_modeset`, `nvidia_rs_drm`, and `nvidia_rs_peermem` on Fedora,
+Nobara, and RHEL-family systems (`x86_64` and `aarch64`).
+
+## Prerequisites
+
+- RPM packaging tools: `sudo dnf install rpm-build systemd-rpm-macros`
+- Kernel headers matching your target kernel:
+  `sudo dnf install kernel-devel-$(uname -r) kernel-headers`
+- The pinned Rust toolchain declared in `rust-toolchain.toml` (with the
+  `x86_64-unknown-none` or `aarch64-unknown-none` target installed, plus
+  `rust-src` on `aarch64`) **available in `root`'s DKMS build environment**
+  (system-wide `PATH` or `/root/.cargo` / `/root/.rustup`), because DKMS runs
+  as `root` during `dnf install` and kernel-upgrade autoinstall.
+- GPU firmware provisioned separately (`nvdriver-dkms` ships kernel modules
+  only): GSP blobs under `/lib/firmware/nvidia/` (e.g. `gsp_*.bin`) or
+  extracted pre-GSP packs under `/lib/firmware/nvidia-rs/` (see
+  [docs/INSTALL.md](../../docs/INSTALL.md)).
+- Matching NVIDIA userspace libraries (`libcuda.so`, `nvidia-smi`, etc.).
+
+## Build a local RPM / SRPM
+
+From the repository root, stage sources in an isolated temporary directory so
+your checkout is never modified:
+
+```sh
+VER="$(sed -n 's/^PACKAGE_VERSION="\([^"]*\)"/\1/p' dkms.conf)" &&
+  : "${VER:?failed to read PACKAGE_VERSION from dkms.conf}" &&
+  BUILD_DIR="$(mktemp -d)" && : "${BUILD_DIR:?mktemp -d failed}" &&
+  mkdir -p "$BUILD_DIR/rpmbuild/SOURCES" "$BUILD_DIR/rpmbuild/SPECS" &&
+  mkdir -p "$BUILD_DIR/nvdriver-$VER" &&
+  cp -a LICENSE Makefile utils.mk version.mk Cargo.toml Cargo.lock rust-toolchain.toml dkms.conf install.sh src kernel-open tools "$BUILD_DIR/nvdriver-$VER/" &&
+  tar -C "$BUILD_DIR" -czf "$BUILD_DIR/rpmbuild/SOURCES/nvdriver-$VER.tar.gz" "nvdriver-$VER" &&
+  cp packaging/fedora/nvdriver.conf "$BUILD_DIR/rpmbuild/SOURCES/" &&
+  cp packaging/fedora/nvdriver-dkms.spec "$BUILD_DIR/rpmbuild/SPECS/" &&
+  rpmbuild --define "_topdir $BUILD_DIR/rpmbuild" -ba "$BUILD_DIR/rpmbuild/SPECS/nvdriver-dkms.spec"
+```
+
+Install the resulting RPM:
+
+```sh
+: "${BUILD_DIR:?BUILD_DIR is not set}" && sudo dnf install "$BUILD_DIR"/rpmbuild/RPMS/*/nvdriver-dkms-*.rpm
+```
+
+Clean up the temporary build directory afterwards:
+
+```sh
+: "${BUILD_DIR:?BUILD_DIR is not set}" && rm -rf "$BUILD_DIR"
+```
+
+## Safe defaults and Secure Boot
+
+- By default `/etc/modprobe.d/nvdriver.conf` sets module options only and does
+  **not** blacklist or disable stock `nvidia` (`AUTOLOAD=0`), and does not
+  pin `uvm_sysfs_compat=1` (matching `install.sh`'s non-standalone default).
+- This package installs `/usr/lib/udev/rules.d/70-nvdriver.rules` only (not
+  `nvdriver-devnodes.service` or `tools/bind_dev_nodes.sh`); run
+  `sudo bash tools/bind_dev_nodes.sh --bind` from the source checkout if you
+  need `/dev/nvidia*` bind mounts.
+- If UEFI Secure Boot is enabled, configure DKMS MOK signing in
+  `/etc/dkms/framework.conf` (and enroll the key via `mokutil --import`) before
+  loading the built modules. See [docs/INSTALL.md](../../docs/INSTALL.md).
+
+## Migrating from `./install.sh` (do not mix install methods)
+
+- Do **not** mix `./install.sh` / `./uninstall.sh` with `nvdriver-dkms`: both
+  write modules to `/lib/modules/<ver>/updates/nvdriver` and manage
+  `/etc/modprobe.d/nvdriver.conf`.
+- If this host was previously installed with `./install.sh` (especially with
+  `AUTOLOAD=1`), run `./uninstall.sh` first **and** rebuild the initramfs
+  (`sudo dracut --regenerate-all --force`) if your distribution embeds
+  `modprobe.d` in the initramfs, before installing `nvdriver-dkms`.
+- Remove a DKMS package install with `sudo dnf remove nvdriver-dkms`, not
+  `./uninstall.sh`.
+
+## Uninstall
+
+```sh
+sudo dnf remove nvdriver-dkms
+```
+
+If you opted into standalone autoloading or added a stock `nvidia` blacklist
+(under `/etc/modules-load.d/` or `/etc/modprobe.d/`), remove those
+operator-created files and rebuild the initramfs
+(`sudo dracut --regenerate-all --force`) before relying on stock NVIDIA at boot.
