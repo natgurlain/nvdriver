@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import pwd
 import re
 import socket
 import stat
@@ -52,12 +53,16 @@ _GIT_LOCAL_ENV = (
     "GIT_COMMON_DIR",
 )
 _DMESG_FILTER_RE = re.compile(r"nvidia_rs|nv_rs|NVRM|\bXid\b|vfio-pci", re.IGNORECASE)
+# The boot command line names disks by serial, volume groups by host (fedora_<host>) and network settings.
+_DMESG_DROP_RE = re.compile(r"command line", re.IGNORECASE)
 _LIBCUDA_VER_RE = re.compile(r"^libcuda\.so\.(\d+(?:\.\d+)+)$")
 _UUID_RE = re.compile(
-    r"\b(?:(GPU|MIG)-)?[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b"
+    r"\b(?:(GPU|MIG)-)?(?:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32})\b"
 )
-_HOME_PATH_RE = re.compile(r"/(?:home|Users)/[^/\s'\":,;)\]]+")
-_MAC_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b")
+_SERIAL_RE = re.compile(r"(serial(?:[ _-]?(?:number|num|no))?[\"']?\s*[:=#]?\s*[\"']?)([A-Za-z0-9-]*\d[A-Za-z0-9-]*)", re.IGNORECASE)
+_DISK_ID_RE = re.compile(r"(/dev/disk/by-[a-z]+/)[^\s'\",;)\]]+")
+_HOME_PATH_RE = re.compile(r"(/(?:home|Users|run/media)/)[^/\s'\":,;)\]]+")
+_MAC_RE = re.compile(r"\b(?:(?:[0-9a-fA-F]{2}:){5}|(?:[0-9a-fA-F]{2}-){5})[0-9a-fA-F]{2}\b")
 _IPV4_OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
 _IPV4_ADDR = rf"(?:{_IPV4_OCTET}\.){{3}}{_IPV4_OCTET}"
 _IPV4_RE = re.compile(rf"(?<![0-9.]){_IPV4_ADDR}(?![0-9.])")
@@ -65,15 +70,14 @@ _IPV4_FULL_RE = re.compile(rf"^{_IPV4_ADDR}$")
 _HEX_GROUP_RE = re.compile(r"^[0-9a-fA-F]{1,4}$")
 _UNDERSCORE_HEX_SUFFIX_RE = re.compile(r"_[0-9a-fA-F]{1,4}$")
 _IPV6_CANDIDATE_RE = re.compile(r"[0-9A-Za-z_.:]+(?:%[A-Za-z0-9._-]+)?")
+# A release can look like an IPv4 address (6.12.0.1), so only names are taken out of these.
+_RELEASE_KEYS = frozenset({"running_kernel", "target_kernel", "configured_release"})
 _PRESERVED_KEYS = frozenset({
     "schema",
     "redacted",
     "status",
     "visibility",
     "parameters_visibility",
-    "running_kernel",
-    "target_kernel",
-    "configured_release",
     "host_architecture",
     "id",
     "version_id",
@@ -315,7 +319,11 @@ def collect_dmesg_excerpt(
         stderr_lower = (proc.stderr or "").lower()
         status = "permission_denied" if "permission" in stderr_lower or "not permitted" in stderr_lower else "error"
         return {"status": status, "lines": []}
-    matched = [line for line in proc.stdout.splitlines() if _DMESG_FILTER_RE.search(line)]
+    matched = [
+        line
+        for line in proc.stdout.splitlines()
+        if _DMESG_FILTER_RE.search(line) and not _DMESG_DROP_RE.search(line)
+    ]
     return {"status": "ok", "lines": matched[-max_lines:]}
 
 
@@ -334,6 +342,25 @@ def _hostname_tokens(hostname: str | tuple[str, ...] | None) -> tuple[str, ...]:
                 tokens.append(candidate)
     tokens.sort(key=len, reverse=True)
     return tuple(tokens)
+
+
+def _user_names() -> tuple[str, ...]:
+    names = {os.environ.get(var) for var in ("USER", "LOGNAME", "SUDO_USER")}
+    try:
+        names.add(pwd.getpwuid(os.getuid()).pw_name)
+    except KeyError:
+        pass
+    return tuple(sorted(name for name in names if name and len(name) >= 2 and name != "root"))
+
+
+def _redact_names(text: str, hostname: str | tuple[str, ...] | None, users: tuple[str, ...]) -> str:
+    # "-" and "_" delimit a name too: fedora_<host>, <host>-gpu.conf.
+    names = [(token, "<HOST>") for token in _hostname_tokens(hostname)] + [(user, "<USER>") for user in users]
+    for name, placeholder in sorted(names, key=lambda item: -len(item[0])):
+        text = re.sub(
+            rf"(?<![A-Za-z0-9<]){re.escape(name)}(?![A-Za-z0-9>])", placeholder, text, flags=re.IGNORECASE
+        )
+    return text
 
 
 def _replace_uuid(match: re.Match[str]) -> str:
@@ -453,39 +480,45 @@ def _redact_ipv6_token(match: re.Match[str]) -> str:
     return f"{':'.join(out_parts)}{suffix}"
 
 
-def redact_text(text: str, *, hostname: str | tuple[str, ...] | None = None) -> str:
-    """Redact hostnames, user home paths, IPv4/IPv6 addresses, MAC addresses, and UUIDs."""
-    out = _UUID_RE.sub(_replace_uuid, text)
-    out = _HOME_PATH_RE.sub(lambda m: f"/{m.group(0).split('/', 2)[1]}/<USER>", out)
+def redact_text(
+    text: str,
+    *,
+    hostname: str | tuple[str, ...] | None = None,
+    users: tuple[str, ...] = (),
+) -> str:
+    """Redact host and user names, home paths, IPv4/IPv6 and MAC addresses, UUIDs, and serial numbers."""
+    out = _DISK_ID_RE.sub(r"\1<DISK>", text)
+    out = _UUID_RE.sub(_replace_uuid, out)
+    out = _SERIAL_RE.sub(r"\1<SERIAL>", out)
+    out = _HOME_PATH_RE.sub(r"\1<USER>", out)
     # Match full IPv6 (e.g. 2001:db8:aa:bb:cc:dd:ee:ff) before standalone MAC substrings.
     out = _IPV6_CANDIDATE_RE.sub(_redact_ipv6_token, out)
     out = _MAC_RE.sub("<MAC>", out)
     out = _IPV4_RE.sub("<IP>", out)
-    for token in _hostname_tokens(hostname):
-        out = re.sub(
-            rf"(?<![A-Za-z0-9_-]){re.escape(token)}(?![A-Za-z0-9_-])",
-            "<HOST>",
-            out,
-            flags=re.IGNORECASE,
-        )
-    return out
+    return _redact_names(out, hostname, users)
 
 
 def _redact_obj(
     value: Any,
     *,
     hostname: str | tuple[str, ...] | None,
+    users: tuple[str, ...] = (),
     key: str | None = None,
     parent_key: str | None = None,
     preserve: bool = False,
 ) -> Any:
     if isinstance(value, str):
-        return value if preserve else redact_text(value, hostname=hostname)
+        if preserve:
+            return value
+        if key in _RELEASE_KEYS:
+            return _redact_names(value, hostname, users)
+        return redact_text(value, hostname=hostname, users=users)
     if isinstance(value, list):
         return [
             _redact_obj(
                 item,
                 hostname=hostname,
+                users=users,
                 key=key,
                 parent_key=parent_key,
                 preserve=preserve,
@@ -499,11 +532,12 @@ def _redact_obj(
         )
         out: dict[Any, Any] = {}
         for k, v in value.items():
-            new_k = redact_text(k, hostname=hostname) if (redact_keys and isinstance(k, str)) else k
+            new_k = redact_text(k, hostname=hostname, users=users) if (redact_keys and isinstance(k, str)) else k
             child_preserve = preserve or (isinstance(k, str) and k in _PRESERVED_KEYS)
             out[new_k] = _redact_obj(
                 v,
                 hostname=hostname,
+                users=users,
                 key=k if isinstance(k, str) else None,
                 parent_key=key,
                 preserve=child_preserve,
@@ -561,7 +595,7 @@ def collect_report(
         "safety": "Read-only collection; no /dev/nvidia* opens, no nvidia-smi/CUDA calls, no sudo.",
     }
     if redact:
-        report = _redact_obj(report, hostname=host_tokens)
+        report = _redact_obj(report, hostname=host_tokens, users=_user_names())
         report["redacted"] = True
     return report
 

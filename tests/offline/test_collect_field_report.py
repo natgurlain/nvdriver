@@ -540,6 +540,38 @@ class FieldReportCollectorTests(unittest.TestCase):
         self.assertIn("/home/<USER>/fw", red_obj["preflight"]["firmware"]["visibility"])
         self.assertIn("/home/<USER>/lib", red_obj["userspace"]["visibility"])
 
+    def test_redaction_of_names_serials_and_labelled_addresses(self) -> None:
+        for text, expected in (
+            ("modprobe.d/myhost-gpu.conf fedora_myhost/root", "modprobe.d/<HOST>-gpu.conf fedora_<HOST>/root"),
+            ("/data/joe/src joe/fix joe_x joey", "/data/<USER>/src <USER>/fix <USER>_x joey"),
+            ("/var/home/joe/x /run/media/ann/disk", "/var/home/<USER>/x /run/media/<USER>/disk"),
+            ("nvidia_rs: iface:fe80::1 up", "nvidia_rs: iface:<IP> up"),
+            ("mac aa-bb-cc-dd-ee-ff", "mac <MAC>"),
+            ("serial number 1320617012345, board serial=03246-A", "serial number <SERIAL>, board serial=<SERIAL>"),
+            ('"SerialNumber": "0324617012345"', '"SerialNumber": "<SERIAL>"'),
+            ("uuid 12345678123412341234123456789abc", "uuid <UUID>"),
+            ("/dev/disk/by-id/ata-Disk_S3Z9NB0K", "/dev/disk/by-id/<DISK>"),
+            ("serializes 0x10 bytes at 0000:01:00.0", "serializes 0x10 bytes at 0000:01:00.0"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(collector.redact_text(text, hostname="myhost.lan", users=("joe",)), expected)
+
+        report = {"preflight": {"running_kernel": "6.12.0.1-myhost-joe"}, "git": {"branch": "joe/fix"}}
+        self.assertEqual(
+            collector._redact_obj(report, hostname="myhost.lan", users=("joe",)),
+            {"preflight": {"running_kernel": "6.12.0.1-<HOST>-<USER>"}, "git": {"branch": "<USER>/fix"}},
+        )
+        with mock.patch.dict(os.environ, {"USER": "root", "LOGNAME": "", "SUDO_USER": "joe"}):
+            self.assertIn("joe", collector._user_names())
+            self.assertNotIn("root", collector._user_names())
+
+    def test_dmesg_excerpt_leaves_out_the_boot_command_line(self) -> None:
+        log = "Kernel command line: root=LABEL=myhost vfio-pci.ids=10de:1db5\nnvidia_rs: loaded\n"
+        result = collector.collect_dmesg_excerpt(
+            run_cmd=lambda *_a, **_k: subprocess.CompletedProcess(["dmesg"], 0, stdout=log, stderr="")
+        )
+        self.assertEqual(result["lines"], ["nvidia_rs: loaded"])
+
     def test_dmesg_env_replace_and_markdown_target_and_fences(self) -> None:
         seen_kwargs: dict[str, Any] = {}
 
