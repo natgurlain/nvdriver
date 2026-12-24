@@ -10,9 +10,9 @@ import unittest
 from unittest import mock
 
 if __package__:
-    from .cc_helper import cc_cmd
+    from .cc_helper import available_cc_cmds, cc_cmd
 else:
-    from cc_helper import cc_cmd
+    from cc_helper import available_cc_cmds, cc_cmd
 
 
 class CcHelperTests(unittest.TestCase):
@@ -45,6 +45,21 @@ class CcHelperTests(unittest.TestCase):
             self.assertEqual(cc_cmd(), ["env", "cc", "-O1"])
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(cc_cmd(), ["cc"])
+
+    def test_available_cc_cmds_falls_back_to_configured_cc(self) -> None:
+        self.assertEqual(available_cc_cmds({"PATH": "", "CC": "env my-cc"}), [["env", "my-cc"]])
+        self.assertEqual(available_cc_cmds({"CC": "other-cc"}), [["other-cc"]])
+        with tempfile.TemporaryDirectory() as td:
+            clang = Path(td) / "clang"
+            clang.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            clang.chmod(clang.stat().st_mode | stat.S_IXUSR)
+            self.assertEqual(available_cc_cmds({"PATH": td, "CC": "other-cc"}), [["clang"]])
+            gcc = Path(td) / "gcc"
+            gcc.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            gcc.chmod(gcc.stat().st_mode | stat.S_IXUSR)
+            self.assertEqual(available_cc_cmds({"PATH": td, "CC": "other-cc"}), [["gcc"], ["clang"]])
+            with mock.patch.dict(os.environ, {"PATH": "", "CC": "env my-cc"}, clear=True):
+                self.assertEqual(available_cc_cmds(), [["env", "my-cc"]])
 
 
 if __name__ == "__main__":
