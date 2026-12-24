@@ -938,6 +938,17 @@ class FedoraPackagingTests(unittest.TestCase):
             )
             self.assertNotEqual(erase_no_src.returncode, 0)
             self.assertTrue((state_dir / ".retained-src" / "9.9.9").is_dir())
+            # Once DKMS has removed the version, neither the backup nor a source tree may be left.
+            (state_dir / ".rpm_upgrade_keep").write_text("replace:10.0.0\n", encoding="utf-8")
+            for section in ("preun", "postun"):
+                res = subprocess.run(
+                    ["sh", "-c", render(section, "9.9.9"), "_", "1"],
+                    env=base_env, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse((state_dir / "reg-9.9.9").exists())
+            self.assertFalse((state_dir / ".retained-src").exists())
+            self.assertFalse((usrsrc_dir / "nvdriver-9.9.9").exists())
 
             # Fallback discovery retry when only .retained-src/<ver> exists and dkms remove fails.
             reset_state()
@@ -1194,16 +1205,11 @@ class FedoraPackagingTests(unittest.TestCase):
             (bin_dir / "rpm").write_text('#!/bin/sh\necho "${VERSIONS:-0.4.0}"\n', encoding="utf-8")
             (bin_dir / "rpm").chmod(0o755)
             (bin_dir / "sudo").write_text(
-                f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log_path}"\n'
-                f'[ "$1" != tar ] || exec "$@"\n'
-                f'[ "$1 $2" = "dkms ${{FAIL_DKMS:-}}" ] || exit 0\n'
-                f'rm -rf "{mods_dir}/6.12.1-ok/extra"\nexit 1\n',
-                encoding="utf-8",
+                f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log_path}"\n', encoding="utf-8"
             )
             (bin_dir / "sudo").chmod(0o755)
-            env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', os.defpath)}", SAVE_DIR=td)
-            repair = repair.replace("/lib/modules", str(mods_dir)).replace(
-                "/var/tmp/nvdriver-modules.XXXXXX", '"$SAVE_DIR/nvdriver-modules.XXXXXX"')
+            env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', os.defpath)}")
+            repair = repair.replace("/lib/modules", str(mods_dir))
             (mods_dir / "6.12.0-stale").mkdir()
             (mods_dir / "6.12.1-ok" / "build").mkdir(parents=True)
             (mods_dir / "6.12.1-ok" / "vmlinuz").touch()
@@ -1229,18 +1235,6 @@ class FedoraPackagingTests(unittest.TestCase):
             self.assertNotIn("6.12.2-missing", calls)
             self.assertNotIn("6.12.0-stale", calls)
             self.assertNotIn("6.12.3-other", calls)
-            # A failed rebuild must bring back the modules that were installed before.
-            module = mods_dir / "6.12.1-ok" / "extra" / "nvidia_rs.ko.xz"
-            for step in ("build", "install"):
-                module.parent.mkdir(exist_ok=True)
-                module.write_text("previous", encoding="utf-8")
-                env["FAIL_DKMS"] = step
-                result = run("6.12.1-ok")
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertEqual(module.read_text(encoding="utf-8"), "previous")
-                self.assertIn("put the previous modules back", result.stderr)
-            del env["FAIL_DKMS"]
-            self.assertEqual(len(list(Path(td).glob("nvdriver-modules.*"))), 2)
             (mods_dir / "6.12.1-ok").rename(mods_dir / "6.12.0-local@host")
             result = run("6.12.0-local@host")
             self.assertEqual(result.returncode, 0, result.stderr)

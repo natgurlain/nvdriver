@@ -85,6 +85,9 @@ Clean up the temporary build directory afterwards:
   running the block below. It replaces that kernel's modules with a fresh
   build of the installed RPM version, even if a working predecessor is
   installed there. `dkms autoinstall` can reuse the previous binaries.
+  If the build or install fails, that kernel can be left without nvdriver
+  modules. The stock `nvidia` driver is not touched. Fix the reported error
+  and run the block again before you load nvdriver on that kernel.
 
   ```sh
   (
@@ -108,21 +111,8 @@ Clean up the temporary build directory afterwards:
     if [ -z "$status" ]; then
       sudo dkms add -m nvdriver -v "$VER" || exit 1
     fi
-    # Keep the installed modules: a failed forced build or install can remove them.
-    saved="$(mktemp -d /var/tmp/nvdriver-modules.XXXXXX)" || exit 1
-    (cd "$kdir" && find . -type f -name 'nvidia_rs*.ko*') > "$saved/list" &&
-      tar -C "$kdir" -T "$saved/list" -cf "$saved/modules.tar" &&
-      tar -tf "$saved/modules.tar" | cmp - "$saved/list" || exit 1
-    if ! sudo dkms build -m nvdriver -v "$VER" --force -k "$KVER" ||
-       ! sudo dkms install -m nvdriver -v "$VER" --force -k "$KVER"; then
-      if sudo tar -C "$kdir" -xf "$saved/modules.tar" && sudo depmod "$KVER"; then
-        echo "Rebuild failed; put the previous modules back. Copy kept in $saved." >&2
-      else
-        echo "Rebuild failed; restore $saved/modules.tar in $kdir before rebooting." >&2
-      fi
-      exit 1
-    fi
-    rm -rf "$saved"
+    sudo dkms build -m nvdriver -v "$VER" --force -k "$KVER" || exit 1
+    sudo dkms install -m nvdriver -v "$VER" --force -k "$KVER" || exit 1
     sudo dkms status -m nvdriver -v "$VER" -k "$KVER"
   )
   ```

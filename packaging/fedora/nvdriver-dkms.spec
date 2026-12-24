@@ -509,6 +509,9 @@ if command -v dkms >/dev/null 2>&1; then
             echo "nvdriver-dkms: dkms remove -m nvdriver -v %{version} --all failed; keeping the package sources. Fix DKMS and retry removal." >&2
             exit 1
         fi
+        # Nothing is registered any more, so %%postun must not bring the sources back.
+        rm -rf "${retained_src}/%{version}"
+        rmdir "$retained_src" "$state_dir" 2>/dev/null || :
     fi
 else
     echo "nvdriver-dkms: dkms is missing; reinstall dkms and retry removal." >&2
