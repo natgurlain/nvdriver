@@ -63,13 +63,13 @@ _IPV4_RE = re.compile(rf"(?<![0-9.]){_IPV4_ADDR}(?![0-9.])")
 _IPV6_ZONE = r"(?:%[A-Za-z0-9._-]+)?"
 _IPV6_RE = re.compile(
     rf"(?<![0-9A-Za-z_:])(?:"
-    rf"(?:[0-9a-fA-F]{{1,4}}:){{7}}[0-9a-fA-F]{{1,4}}"
-    rf"|(?:[0-9a-fA-F]{{1,4}}:){{6}}{_IPV4_ADDR}"
-    rf"|::(?:[fF]{{4}}(?::0{{1,4}})?:)?{_IPV4_ADDR}"
-    rf"|(?:[0-9a-fA-F]{{1,4}}:){{1,5}}:{_IPV4_ADDR}"
+    rf"(?:[0-9a-fA-F]{{1,4}}:){{6}}{_IPV4_ADDR}"
+    rf"|(?:[0-9a-fA-F]{{1,4}}:){{1,5}}:(?:[0-9a-fA-F]{{1,4}}:){{0,4}}{_IPV4_ADDR}"
+    rf"|::(?:[0-9a-fA-F]{{1,4}}:){{0,5}}{_IPV4_ADDR}"
+    rf"|(?:[0-9a-fA-F]{{1,4}}:){{7}}[0-9a-fA-F]{{1,4}}"
     rf"|(?:[0-9a-fA-F]{{1,4}}:){{1,7}}:(?:[0-9a-fA-F]{{1,4}}(?::[0-9a-fA-F]{{1,4}}){{0,5}})?"
     rf"|::(?:[0-9a-fA-F]{{1,4}}:){{0,6}}[0-9a-fA-F]{{1,4}}"
-    rf"){_IPV6_ZONE}(?![0-9A-Za-z_:])"
+    rf"){_IPV6_ZONE}(?![0-9A-Za-z_:])(?!\.[0-9])"
 )
 _PRESERVED_KEYS = frozenset({
     "schema",
@@ -269,7 +269,10 @@ def collect_loaded_modules(sys_root: Path = Path("/sys")) -> dict[str, Any]:
 def collect_userspace_versions(lib_dirs: tuple[Path, ...] = DEFAULT_LIB_DIRS) -> dict[str, Any]:
     versions: set[str] = set()
     visibility: dict[str, str] = {}
-    for directory in lib_dirs:
+    search_dirs = dict.fromkeys(
+        d for directory in lib_dirs for d in (directory, directory / "nvidia" / "current")
+    )
+    for directory in search_dirs:
         entries, vis = preflight.directory_entries(directory)
         visibility[str(directory)] = vis
         if vis != "visible":
@@ -348,8 +351,9 @@ def redact_text(text: str, *, hostname: str | tuple[str, ...] | None = None) -> 
     """Redact hostnames, user home paths, IPv4/IPv6 addresses, MAC addresses, and UUIDs."""
     out = _UUID_RE.sub(_replace_uuid, text)
     out = _HOME_PATH_RE.sub(lambda m: f"/{m.group(0).split('/', 2)[1]}/<USER>", out)
-    out = _MAC_RE.sub("<MAC>", out)
+    # Match full IPv6 (e.g. 2001:db8:aa:bb:cc:dd:ee:ff) before standalone MAC substrings.
     out = _IPV6_RE.sub("<IP>", out)
+    out = _MAC_RE.sub("<MAC>", out)
     out = _IPV4_RE.sub("<IP>", out)
     for token in _hostname_tokens(hostname):
         out = re.sub(
@@ -523,7 +527,13 @@ def format_markdown(report: dict[str, Any]) -> str:
                 f"{params or 'no readable parameters'}"
             )
     else:
-        lines.append("- `nvidia_rs` not loaded")
+        mod_vis = report["loaded_modules"].get("visibility")
+        if mod_vis == "visible":
+            lines.append("- `nvidia_rs` not loaded")
+        else:
+            lines.append(
+                f"- `nvidia_rs` state unknown (`/sys/module` visibility: `{mod_vis or 'unknown'}`)"
+            )
 
     summary_text = preflight.format_summary(pf)
     summary_fence = _markdown_fence(summary_text)

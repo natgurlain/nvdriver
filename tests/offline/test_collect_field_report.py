@@ -60,12 +60,13 @@ def _make_fake_lib(root: Path) -> Path:
 
 def _init_git_repo(repo: Path) -> None:
     repo.mkdir(parents=True)
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
-    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+    env = collector._isolated_git_env(repo_root=repo)
+    subprocess.run(["git", "init", "-q"], cwd=repo, env=env, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, env=env, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, env=env, check=True)
     (repo / "README.md").write_text("ok\n", encoding="utf-8")
-    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "README.md"], cwd=repo, env=env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, env=env, check=True)
 
 
 class FieldReportCollectorTests(unittest.TestCase):
@@ -358,8 +359,12 @@ class FieldReportCollectorTests(unittest.TestCase):
             (lib_dir / "libcuda.so.580.178.04").write_text("", encoding="utf-8")
             (lib_dir / "libcuda.so.999.0.0").mkdir()
             (lib_dir / "libcuda.so.888.0.0").symlink_to(lib_dir / "does-not-exist")
+            debian_dir = lib_dir / "nvidia" / "current"
+            debian_dir.mkdir(parents=True)
+            (debian_dir / "libcuda.so.570.124.06").write_text("", encoding="utf-8")
             userspace = collector.collect_userspace_versions((lib_dir,))
-            self.assertEqual(userspace["libcuda_versions"], ["580.178.04"])
+            self.assertEqual(userspace["libcuda_versions"], ["570.124.06", "580.178.04"])
+            self.assertIn(str(debian_dir), userspace["visibility"])
 
     def test_git_isolation_env_flags_and_partial_status(self) -> None:
         calls: list[tuple[list[str], dict[str, Any]]] = []
@@ -419,6 +424,8 @@ class FieldReportCollectorTests(unittest.TestCase):
         sample = (
             "dotted=1.2.3.4.5 ip=192.168.10.42-gw host=MyBox.Lan alt=mybox "
             "v6a=fe80::1%eth0 v6b=2001:db8::1 v6c=::ffff:192.0.2.1 v6d=::1 "
+            "v6e=2001:db8::abcd:192.168.10.42 v6f=2001:db8:aa:bb:cc:dd:ee:ff "
+            "v6p=fe80::1. mac=aa:bb:cc:dd:ee:ff "
             "bdf=0000:01:00.0 id=10de:1db5 rust=std::io "
             "u1=GPU-12345678-1234-5678-9abc-def012345678 "
             "u2=MIG-87654321-4321-8765-cba9-876543210fed "
@@ -434,6 +441,12 @@ class FieldReportCollectorTests(unittest.TestCase):
         self.assertNotIn("2001:db8::1", red)
         self.assertNotIn("192.0.2.1", red)
         self.assertNotIn("::1", red)
+        self.assertIn("v6e=<IP>", red)
+        self.assertNotIn(".168.10.42", red)
+        self.assertIn("v6f=<IP>", red)
+        self.assertNotIn("2001:db8:<MAC>", red)
+        self.assertIn("v6p=<IP>.", red)
+        self.assertIn("mac=<MAC>", red)
         self.assertIn("0000:01:00.0", red)
         self.assertIn("10de:1db5", red)
         self.assertIn("std::io", red)
@@ -515,6 +528,14 @@ class FieldReportCollectorTests(unittest.TestCase):
 
         report["dmesg"] = {"status": "disabled", "lines": []}
         self.assertNotIn("### Kernel log excerpt (dmesg)", collector.format_markdown(report))
+
+        report["loaded_modules"] = {"visibility": "inaccessible", "modules": {}}
+        md_inacc = collector.format_markdown(report)
+        self.assertIn("`nvidia_rs` state unknown (`/sys/module` visibility: `inaccessible`)", md_inacc)
+        self.assertNotIn("`nvidia_rs` not loaded", md_inacc)
+
+        report["loaded_modules"] = {"visibility": "visible", "modules": {}}
+        self.assertIn("`nvidia_rs` not loaded", collector.format_markdown(report))
 
 
 if __name__ == "__main__":
