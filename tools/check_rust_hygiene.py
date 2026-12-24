@@ -513,7 +513,7 @@ def _find_annotated_item_end(masked: str, start: int) -> int:
                 prev_was_colon2 = False
                 k += 2
                 continue
-            if c == ">" and nxt == "=":
+            if c == ">" and nxt == "=" and angle == 0:
                 prev_starts_expr = True
                 prev_was_colon2 = False
                 k += 2

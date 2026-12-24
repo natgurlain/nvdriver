@@ -2480,6 +2480,9 @@ class RustHygieneTests(unittest.TestCase):
             ("#[cfg(test)]\nif x > { 1 } {\n    a.fill(0);\n}\na.fill(1);\n", 6),
             ("#[cfg(test)]\nif a < b && c > { 1 } {\n    a.fill(0);\n}\na.fill(1);\n", 6),
             ("#[cfg(test)]\nif foo::<{ 1 + 1 }>() {\n    a.fill(0);\n}\na.fill(1);\n", 6),
+            ("#[cfg(test)]\nif let None::<u8>=x && let true = enabled {}\na.fill(1);\n", 4),
+            ("#[cfg(test)]\nif let None::<Option<u8>>=x && let true = enabled {}\na.fill(1);\n", 4),
+            ("#[cfg(test)]\nif x >= y {\n    a.fill(0);\n}\na.fill(1);\n", 6),
         ]
         for idx, (body, expected_line) in enumerate(cases):
             with self.subTest(case=idx):
@@ -2487,15 +2490,28 @@ class RustHygieneTests(unittest.TestCase):
                 findings = hygiene.scan_source("src/nvidia/src/a.rs", src, rule="banned")
                 self.assertEqual([(f.line, f.check) for f in findings], [(expected_line, "fill")])
 
-        safety_src = (
-            "fn f(p: *const u8) {\n"
-            "#[cfg(test)]\n"
-            "match None::<u8> { Some(_) => {}, None => {} }\n"
-            "unsafe { *p }\n"
-            "}\n"
-        )
-        safety_findings = hygiene.scan_source("src/nvidia/src/a.rs", safety_src, rule="safety")
-        self.assertEqual([(f.line, f.check) for f in safety_findings], [(4, "missing_safety_comment")])
+        safety_cases = [
+            (
+                "fn f(p: *const u8) {\n"
+                "#[cfg(test)]\n"
+                "match None::<u8> { Some(_) => {}, None => {} }\n"
+                "unsafe { *p }\n"
+                "}\n",
+                [(4, "missing_safety_comment")],
+            ),
+            (
+                "fn f(x: Option<u8>, enabled: bool, p: *const u8) {\n"
+                "#[cfg(test)]\n"
+                "if let None::<u8>=x && let true = enabled {}\n"
+                "unsafe { let _ = *p; }\n"
+                "}\n",
+                [(4, "missing_safety_comment")],
+            ),
+        ]
+        for idx, (safety_src, expected) in enumerate(safety_cases):
+            with self.subTest(safety_case=idx):
+                safety_findings = hygiene.scan_source("src/nvidia/src/a.rs", safety_src, rule="safety")
+                self.assertEqual([(f.line, f.check) for f in safety_findings], expected)
 
     def test_diff_change_from_sources_scales_on_large_file(self):
         lines = [f"let x_{i % 7} = {i % 13};\n" for i in range(4000)]
