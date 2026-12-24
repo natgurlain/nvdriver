@@ -1,6 +1,7 @@
 %global debug_package %{nil}
 
 Name:           nvdriver-dkms
+# Bump Version and dkms.conf's PACKAGE_VERSION for any change to the DKMS build inputs.
 Version:        0.4.0
 Release:        1%{?dist}
 Summary:        Open-source Rust Linux kernel driver for NVIDIA GPUs (DKMS)

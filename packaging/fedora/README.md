@@ -22,6 +22,13 @@ Nobara, and RHEL-family systems (`x86_64` and `aarch64`).
 
 ## Build a local RPM / SRPM
 
+For an upgrade, bump `PACKAGE_VERSION` in `dkms.conf` and `Version` in
+`nvdriver-dkms.spec` together whenever the driver sources or other DKMS build
+inputs change. Reserve `Release`-only bumps for identical build inputs.
+DKMS uses one `/usr/src/nvdriver-<version>` directory per version. Restoring
+the previous kernel modules after a failed build cannot recover overwritten
+sources for the next kernel.
+
 From the repository root, stage sources in an isolated temporary directory so
 your checkout is never modified:
 
