@@ -193,8 +193,9 @@ if command -v dkms >/dev/null 2>&1; then
     fi
     if [ "$preserve_old" -eq 1 ]; then
         echo "nvdriver-dkms: preserving DKMS version %{version} because the incoming package did not finish building/installing." >&2
-        if dkms status -m nvdriver -v "%{version}" 2>/dev/null | grep -q . && \
-           [ -d "%{_usrsrc}/nvdriver-%{version}" ]; then
+        # A failed status query cannot rule out a registration that still needs these sources.
+        if [ -d "%{_usrsrc}/nvdriver-%{version}" ] && \
+           { ! old_status="$(dkms status -m nvdriver -v "%{version}" 2>/dev/null)" || [ -n "$old_status" ]; }; then
             backup_dir="${retained_src}/%{version}"
             backup_tmp="${retained_src}/.tmp.%{version}.$$"
             if mkdir -p "$retained_src" && \

@@ -880,6 +880,8 @@ class FedoraPackagingTests(unittest.TestCase):
                 with self.subTest(multi_kernel_preserve=label):
                     reset_state()
                     (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
+                    old_src.mkdir()
+                    (old_src / "dkms.conf").write_text("ok\n", encoding="utf-8")
                     res_mk_keep = subprocess.run(
                         ["sh", "-c", render("post", "9.9.9", modules_root=mods_root), "_", "2"],
                         env={**base_env, **extra_env},
@@ -892,10 +894,11 @@ class FedoraPackagingTests(unittest.TestCase):
                     )
                     preun_mk = subprocess.run(
                         ["sh", "-c", render("preun", version), "_", "1"],
-                        env=base_env, capture_output=True, text=True, check=False,
+                        env={**base_env, **extra_env}, capture_output=True, text=True, check=False,
                     )
                     self.assertEqual(preun_mk.returncode, 0, preun_mk.stderr)
                     self.assertTrue((state_dir / f"reg-{version}").exists())
+                    self.assertTrue((state_dir / ".retained-src" / version / "dkms.conf").is_file())
 
             # 10) Cleanup restores missing /usr/src/nvdriver-<rver> before dkms remove.
             reset_state()
