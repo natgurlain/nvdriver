@@ -137,35 +137,82 @@ import sys
 import tarfile
 
 archive, version, kernel = sys.argv[1:]
-# Read literal assignments in DKMS order without executing configuration as root.
+
+# Scan one assignment word, without evaluating substitutions in unrelated settings.
+def value_end(text, pos):
+    ends = []
+    while pos < len(text):
+        ch = text[pos]
+        end = ends[-1] if ends else None
+        if ch == end:
+            ends.pop()
+        elif end == "'":
+            pass
+        elif ch == "\\":
+            pos += 1
+        elif text.startswith(("$((", "${dkms_tree=", "${dkms_tree:=", "${dkms_tree["), pos):
+            # Arithmetic and parameter assignments can change dkms_tree in this shell.
+            raise ValueError("unsupported assignment expansion")
+        elif text.startswith("$(", pos):
+            ends.append(")")
+            pos += 1
+        elif ch == "`" or (ch in "'\"" and end not in ('"', "`")):
+            ends.append(ch)
+        elif end in ('"', "`"):
+            pass
+        elif end == ")":
+            if ch == "(":
+                ends.append(")")
+            elif ch == "#" and text[pos - 1] in " \t\n(;":
+                pos = text.index("\n", pos)
+            elif text.startswith("<<", pos):
+                raise ValueError("unsupported here-document")
+        elif ch in " \t\n;&|<>()":
+            break
+        pos += 1
+    if ends or pos > len(text):
+        raise ValueError("unfinished assignment")
+    return pos
+
+
+def read_cache(path, cache):
+    text = path.read_text()
+    if "dkms_tree" not in text.replace("\\\n", ""):
+        return cache
+    pos = 0
+    while pos < len(text):
+        skip = re.compile(r"[ \t\n]+|#[^\n]*").match(text, pos)
+        if skip:
+            pos = skip.end()
+            continue
+        assignment = re.compile(r"(?:export[ \t]+)?([a-zA-Z_]\w*)=").match(text, pos)
+        if not assignment:
+            raise ValueError("expected an assignment")
+        end = value_end(text, assignment.end())
+        # A comment starts between words, never inside a path like /var/lib/dkms#x.
+        tail = re.compile(r"(?:[ \t]+(?:#[^\n]*)?)?(?:\n|\Z)").match(text, end)
+        if not tail:
+            raise ValueError("expected one assignment per line")
+        pos = tail.end()
+        if assignment[1] == "dkms_tree":
+            value = text[assignment.end():end]
+            if any(c in value for c in "$`\n") or ":~" in value:
+                raise ValueError("expected a literal dkms_tree")
+            cache, = shlex.split(value)
+            if not cache.startswith("/"):
+                raise ValueError("expected an absolute dkms_tree")
+    return cache
+
+
 config = Path("/etc/dkms")
 cache = "/var/lib/dkms"
 for path in [config / "framework.conf", *sorted((config / "framework.conf.d").glob("*.conf"))]:
     if path.name.startswith(".") or not path.exists():
         continue
-    lines = [line.strip() for line in path.read_text().splitlines() if not line.lstrip().startswith("#")]
-    if not any("dkms_tree" in line for line in lines):
-        continue
-    for line in lines:
-        if not line:
-            continue
-        assignment = re.match(r"(?:export\s+)?(\w+)=", line)
-        if not assignment or line.endswith("\\"):
-            sys.exit("Cannot determine DKMS cache directory: " + str(path))
-        # Accept one assignment per line. Unquoted shell operators start another token.
-        lexer = shlex.shlex(line[assignment.start(1):], posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        lexer.commenters = ""
-        field = lexer.get_token()
-        # A comment starts between words, never inside a path like /var/lib/dkms#x.
-        lexer.commenters = "#"
-        if lexer.get_token() is not None:
-            sys.exit("Cannot determine DKMS cache directory: " + str(path))
-        if assignment[1] != "dkms_tree":
-            continue
-        cache = field.split("=", 1)[1]
-        if not cache.startswith("/") or any(c in cache for c in "$`"):
-            sys.exit("Expected a literal absolute dkms_tree in " + str(path))
+    try:
+        cache = read_cache(path, cache)
+    except (OSError, ValueError) as err:
+        sys.exit(f"Cannot determine DKMS cache directory: {path}: {err}")
 tree = Path(cache) / "nvdriver" / version
 relative = Path(kernel) / os.uname().machine / "module"
 conf = tree / "source/dkms.conf"

@@ -509,6 +509,13 @@ class FedoraPackagingTests(unittest.TestCase):
                 (f'dkms_tree="{state_dir}/cache" # override', True),
                 (f'export dkms_tree={state_dir}/dir#x/../cache # override', True),
                 (f'dkms_tree="{state_dir}/cache"\nmok_signing_key="$dkms_tree/mok.key"', True),
+                (f'dkms_tree={state_dir}/cache\nmok_signing_key=$(printf /etc/dkms/mok.key)', True),
+                (f'mok_signing_key="$(printf /etc/dkms/mok.key)"\ndkms_tree={state_dir}/cache', True),
+                (f'mok_signing_key="first\ndkms_tree=/unused\nlast"\ndkms_tree={state_dir}/cache', True),
+                (f'dkms_tree={state_dir}/cache\nother=some\\\nthing', True),
+                (f'dkms_tree={state_dir}/cache\nother=$(printf "%s" "$(touch {state_dir}/executed)")', True),
+                (f'dkms_tree={state_dir}/cache\nother="unfinished', False),
+                (f'dkms_tree={state_dir}/cache\nother=$(printf unfinished', False),
                 ('mok_signing_key="${dkms_tree}/key;old"', True),
                 ('mok_signing_key="${dkms_tree}/key" # don\'t parse this', True),
                 ('mok_signing_key="${dkms_tree}/key" # dkms_tree=/unused', True),
@@ -520,6 +527,12 @@ class FedoraPackagingTests(unittest.TestCase):
                 ('other=1;dkms_tree=/unused', False),
                 ('other=1; dkms_tree[0]=/unused', False),
                 ('other=1&&dkms_tree+=/unused', False),
+                ('other=$((dkms_tree=4))', False),
+                ('other=${dkms_tree:=/unused}', False),
+                ('other=$(printf value); dkms_tree=/unused', False),
+                ('dkms_tree[0]=/unused', False),
+                ('dkms_tree+=/unused', False),
+                ('other=1 \\\n dkms_tree=/unused', False),
             ):
                 with self.subTest(assignment=assignment):
                     reset_state()
@@ -537,6 +550,10 @@ class FedoraPackagingTests(unittest.TestCase):
                         capture_output=True, text=True, check=True,
                     )
                     self.assertEqual((state_dir / "restored").exists(), rebuild, res.stderr)
+                    self.assertFalse((state_dir / "executed").exists())
+                    if "unfinished" in assignment:
+                        self.assertIn("Cannot determine DKMS cache directory", res.stderr)
+                        self.assertNotIn("Traceback", res.stderr)
                     self.assertEqual("build --force" in log_path.read_text(), rebuild)
                     self.assertFalse(list(state_dir.glob("rollback.*")), res.stderr)
 
@@ -1113,48 +1130,46 @@ class FedoraPackagingTests(unittest.TestCase):
         for required in ("LICENSE", "dkms.conf", "install.sh", "Makefile", "Cargo.toml", "src", "kernel-open", "tools"):
             self.assertIn(required, blocks[0])
 
-        # Functional test of the key-rotation rebuild loop in README.md (including spaces in path).
-        loop_block = next(b for b in blocks if "/lib/modules/*" in b)
+        repair = next(b for b in blocks if "sudo dkms build" in b)
         with tempfile.TemporaryDirectory() as td:
             mods_dir = Path(td) / "mod dir"
             mods_dir.mkdir()
             bin_dir = Path(td) / "bin"
             bin_dir.mkdir()
             log_path = Path(td) / "calls.log"
-            (bin_dir / "rpm").write_text("#!/bin/sh\necho 0.4.0\n", encoding="utf-8")
+            (bin_dir / "rpm").write_text('#!/bin/sh\necho "${VERSIONS:-0.4.0}"\n', encoding="utf-8")
             (bin_dir / "rpm").chmod(0o755)
             (bin_dir / "sudo").write_text(
                 f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log_path}"\n', encoding="utf-8"
             )
             (bin_dir / "sudo").chmod(0o755)
             env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', os.defpath)}")
-            rendered_loop = loop_block.replace("/lib/modules/*", f'"{mods_dir}"/*')
-
-            empty = subprocess.run(["sh", "-c", rendered_loop], env=env, capture_output=True, text=True, check=False)
-            self.assertNotEqual(empty.returncode, 0)
-            self.assertIn("No installed kernels found", empty.stderr)
-
-            (mods_dir / "6.12.0-stale").mkdir()  # No vmlinuz/modules.dep -> skipped as stale.
+            repair = repair.replace("/lib/modules", str(mods_dir))
+            (mods_dir / "6.12.0-stale").mkdir()
             (mods_dir / "6.12.1-ok" / "build").mkdir(parents=True)
-            (mods_dir / "6.12.1-ok" / "vmlinuz").write_text("", encoding="utf-8")
-            stale_skipped = subprocess.run(["sh", "-c", rendered_loop], env=env, capture_output=True, text=True, check=False)
-            self.assertEqual(stale_skipped.returncode, 0, stale_skipped.stderr)
-            self.assertNotIn("6.12.0-stale", stale_skipped.stderr)
-            stale_calls = log_path.read_text(encoding="utf-8")
-            self.assertIn("dkms build -m nvdriver -v 0.4.0 --force -k 6.12.1-ok", stale_calls)
-            self.assertNotIn("6.12.0-stale", stale_calls)
-
-            log_path.write_text("", encoding="utf-8")
+            (mods_dir / "6.12.1-ok" / "vmlinuz").touch()
             (mods_dir / "6.12.2-missing").mkdir()
-            (mods_dir / "6.12.2-missing" / "modules.dep").write_text("", encoding="utf-8")
-            mixed = subprocess.run(["sh", "-c", rendered_loop], env=env, capture_output=True, text=True, check=False)
-            self.assertNotEqual(mixed.returncode, 0)
-            self.assertIn("Missing headers for kernel 6.12.2-missing", mixed.stderr)
+            (mods_dir / "6.12.2-missing" / "modules.dep").touch()
+            (mods_dir / "6.12.3-other" / "build").mkdir(parents=True)
+            (mods_dir / "6.12.3-other" / "modules.dep").touch()
+
+            def run(kver, versions="0.4.0"):
+                return subprocess.run(
+                    ["sh", "-c", repair], env=dict(env, KVER=kver, VERSIONS=versions), capture_output=True, text=True
+                )
+
+            for kver in ("", "..", "../6.12.1-ok", "6.12.0-stale", "6.12.2-missing"):
+                self.assertNotEqual(run(kver).returncode, 0, kver)
+            self.assertNotEqual(run("6.12.1-ok", "0.4.0\n0.3.0").returncode, 0)
+            self.assertFalse(log_path.exists())
+            result = run("6.12.1-ok")
+            self.assertEqual(result.returncode, 0, result.stderr)
             calls = log_path.read_text(encoding="utf-8")
             self.assertIn("dkms build -m nvdriver -v 0.4.0 --force -k 6.12.1-ok", calls)
             self.assertIn("dkms install -m nvdriver -v 0.4.0 --force -k 6.12.1-ok", calls)
             self.assertNotIn("6.12.2-missing", calls)
             self.assertNotIn("6.12.0-stale", calls)
+            self.assertNotIn("6.12.3-other", calls)
 
     def test_rpmspec_parse_if_available(self) -> None:
         rpmspec = shutil.which("rpmspec")

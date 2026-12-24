@@ -68,46 +68,44 @@ Clean up the temporary build directory afterwards:
   (typically `/var/lib/dkms/mok.pub`). If headers were missing or the initial
   build failed, install the headers for each affected kernel (e.g.
   `sudo dnf install "kernel-devel-$(uname -r)"` for the running kernel).
-  Use the following procedure for failed builds, failed upgrades and signing
-  key changes. It registers the installed RPM version if necessary and forces
-  a rebuild and install for each kernel. `dkms autoinstall` can reuse binaries
-  restored from a previous build of the same version.
+  For failed builds, failed upgrades or signing key changes, inspect
+  `sudo dkms status -m nvdriver` and `rpm -q nvdriver-dkms` first. Choose
+  **one kernel** to repair. Set `KVER` to its exact release (for example,
+  `KVER="$(uname -r)"` for the running kernel) in the same shell before
+  running the block below. It replaces that kernel's modules with a fresh
+  build of the installed RPM version, even if a working predecessor is
+  installed there. `dkms autoinstall` can reuse the previous binaries.
 
   ```sh
   (
+    case "${KVER:-}" in
+      ''|.|..|-*|*[!A-Za-z0-9._+~^-]*) echo "Select one kernel release in KVER." >&2; exit 1 ;;
+    esac
+    kdir="/lib/modules/$KVER"
+    if [ ! -f "$kdir/vmlinuz" ] && [ ! -f "$kdir/modules.dep" ]; then
+      echo "No installed kernel $KVER in $kdir." >&2
+      exit 1
+    fi
+    if [ ! -d "$kdir/build" ]; then
+      echo "Missing headers for kernel $KVER ($kdir/build); install kernel-devel-$KVER." >&2
+      exit 1
+    fi
     VER="$(rpm -q --qf '%{VERSION}\n' nvdriver-dkms)" || exit 1
+    case "$VER" in
+      ''|.|..|-*|*[!A-Za-z0-9._+~^-]*) echo "Resolve multiple or invalid RPM versions first." >&2; exit 1 ;;
+    esac
     status="$(sudo dkms status -m nvdriver -v "$VER")" || exit 1
     if [ -z "$status" ]; then
       sudo dkms add -m nvdriver -v "$VER" || exit 1
     fi
-    found=0
-    missing=0
-    for kdir in /lib/modules/*; do
-      [ -d "$kdir" ] || continue
-      [ -f "${kdir}/vmlinuz" ] || [ -f "${kdir}/modules.dep" ] || continue
-      found=1
-      kver="${kdir##*/}"
-      if [ ! -d "${kdir}/build" ]; then
-        echo "Missing headers for kernel ${kver} (${kdir}/build); install kernel-devel-${kver}." >&2
-        missing=1
-        continue
-      fi
-      sudo dkms build -m nvdriver -v "$VER" --force -k "$kver" &&
-        sudo dkms install -m nvdriver -v "$VER" --force -k "$kver" || exit 1
-    done
-    if [ "$found" -eq 0 ]; then
-      echo "No installed kernels found under /lib/modules/*." >&2
-      exit 1
-    fi
-    if [ "$missing" -ne 0 ]; then
-      exit 1
-    fi
-    sudo dkms status -m nvdriver -v "$VER"
+    sudo dkms build -m nvdriver -v "$VER" --force -k "$KVER" || exit 1
+    sudo dkms install -m nvdriver -v "$VER" --force -k "$KVER" || exit 1
+    sudo dkms status -m nvdriver -v "$VER" -k "$KVER"
   )
   ```
 
-  Verify that every target kernel shows `installed` for the RPM version.
-  Directories without `vmlinuz` or `modules.dep` are skipped. With the default
+  Verify that the selected kernel shows `installed` for the RPM version
+  before repeating for another affected kernel. With the default
   key, check that the `.pub` certificate exists before running
   `sudo mokutil --import /var/lib/dkms/mok.pub` and completing MokManager
   enrollment on reboot.
