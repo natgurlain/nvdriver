@@ -466,6 +466,7 @@ def _find_annotated_item_end(masked: str, start: int) -> int:
     is_control_flow = head_kw in {"if", "while", "match", "for"}
     in_pattern = head_kw == "for"
     prev_starts_expr = head_kw in {"if", "while", "match"}
+    prev_was_colon2 = False
     paren = 0
     brack = 0
     angle = 0
@@ -480,59 +481,79 @@ def _find_annotated_item_end(masked: str, start: int) -> int:
             paren -= 1
             if paren == 0 and brack == 0:
                 prev_starts_expr = False
+                prev_was_colon2 = False
         elif c == "[":
             brack += 1
         elif c == "]" and brack > 0:
             brack -= 1
             if paren == 0 and brack == 0:
                 prev_starts_expr = False
+                prev_was_colon2 = False
         elif paren == 0 and brack == 0:
+            if is_control_flow and c.isspace():
+                k += 1
+                continue
+            if c == ":" and nxt == ":":
+                if is_control_flow:
+                    prev_was_colon2 = True
+                    prev_starts_expr = False
+                k += 2
+                continue
             if c == "-" and nxt == ">":
+                prev_was_colon2 = False
                 k += 2
                 continue
             if c == "=" and nxt == ">":
                 angle = 0
+                prev_was_colon2 = False
                 k += 2
                 continue
             if c == "<" and nxt in ("<", "="):
                 prev_starts_expr = True
+                prev_was_colon2 = False
                 k += 2
                 continue
             if c == ">" and nxt == "=":
                 prev_starts_expr = True
+                prev_was_colon2 = False
                 k += 2
                 continue
             if c == ">" and nxt == ">" and angle == 0:
                 prev_starts_expr = True
+                prev_was_colon2 = False
                 k += 2
                 continue
             if c == "<":
-                angle += 1
                 if is_control_flow:
+                    if prev_was_colon2 or angle > 0 or prev_starts_expr:
+                        angle += 1
                     prev_starts_expr = True
+                    prev_was_colon2 = False
                     k += 1
                     continue
+                angle += 1
             elif c == ">" and angle > 0:
                 angle -= 1
                 if is_control_flow:
-                    prev_starts_expr = True
+                    prev_starts_expr = False
+                    prev_was_colon2 = False
                     k += 1
                     continue
             if is_control_flow:
-                if c.isspace():
-                    k += 1
-                    continue
                 if (c, nxt) in {("=", "="), ("!", "="), ("&", "&"), ("|", "|")}:
                     prev_starts_expr = True
+                    prev_was_colon2 = False
                     k += 2
                     continue
                 if c == "=":
                     in_pattern = False
                     prev_starts_expr = True
+                    prev_was_colon2 = False
                     k += 1
                     continue
                 if c == "." and nxt == ".":
                     prev_starts_expr = False
+                    prev_was_colon2 = False
                     k += 2
                     continue
                 ident_end = _match_rust_ident(masked, k)
@@ -548,6 +569,7 @@ def _find_annotated_item_end(masked: str, start: int) -> int:
                         prev_starts_expr = True
                     else:
                         prev_starts_expr = False
+                    prev_was_colon2 = False
                     k = ident_end
                     continue
         if paren == 0 and brack == 0:
@@ -563,8 +585,9 @@ def _find_annotated_item_end(masked: str, start: int) -> int:
                 break
             if c == "{":
                 brace_end = _find_matching_delim(masked, k, "{", "}")
-                if is_control_flow and (in_pattern or prev_starts_expr):
+                if is_control_flow and (in_pattern or prev_starts_expr or angle > 0):
                     prev_starts_expr = False
+                    prev_was_colon2 = False
                     k = brace_end + 1 if brace_end < n else n
                     continue
                 if angle > 0 and not is_control_flow:
@@ -577,6 +600,7 @@ def _find_annotated_item_end(masked: str, start: int) -> int:
                     prev_starts_expr = True
                 else:
                     prev_starts_expr = False
+                prev_was_colon2 = False
         k += 1
     if not is_item and m_head is not None and m_head.group(0) == "if":
         p = item_end

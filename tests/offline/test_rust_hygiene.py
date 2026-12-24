@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -2474,6 +2475,11 @@ class RustHygieneTests(unittest.TestCase):
             ("#[cfg(test)]\nfor x in 0.. {\n    a.fill(0);\n}\na.fill(1);\n", 6),
             ("#[cfg(test)]\nif x == 1 {\n    a.fill(0);\n}\na.fill(1);\n", 6),
             ("#[cfg(test)]\nif r#let {\n    a.fill(0);\n}\na.fill(1);\n", 6),
+            ("#[cfg(test)]\nmatch None::<u8> { Some(_) => {}, None => {} }\na.fill(1);\n", 4),
+            ("#[cfg(test)]\nmatch None::<Option<u8>> { Some(_) => {}, None => {} }\na.fill(1);\n", 4),
+            ("#[cfg(test)]\nif x > { 1 } {\n    a.fill(0);\n}\na.fill(1);\n", 6),
+            ("#[cfg(test)]\nif a < b && c > { 1 } {\n    a.fill(0);\n}\na.fill(1);\n", 6),
+            ("#[cfg(test)]\nif foo::<{ 1 + 1 }>() {\n    a.fill(0);\n}\na.fill(1);\n", 6),
         ]
         for idx, (body, expected_line) in enumerate(cases):
             with self.subTest(case=idx):
@@ -2481,13 +2487,26 @@ class RustHygieneTests(unittest.TestCase):
                 findings = hygiene.scan_source("src/nvidia/src/a.rs", src, rule="banned")
                 self.assertEqual([(f.line, f.check) for f in findings], [(expected_line, "fill")])
 
+        safety_src = (
+            "fn f(p: *const u8) {\n"
+            "#[cfg(test)]\n"
+            "match None::<u8> { Some(_) => {}, None => {} }\n"
+            "unsafe { *p }\n"
+            "}\n"
+        )
+        safety_findings = hygiene.scan_source("src/nvidia/src/a.rs", safety_src, rule="safety")
+        self.assertEqual([(f.line, f.check) for f in safety_findings], [(4, "missing_safety_comment")])
+
     def test_diff_change_from_sources_scales_on_large_file(self):
         lines = [f"let x_{i % 7} = {i % 13};\n" for i in range(4000)]
         old_src = "".join(lines)
         new_src = old_src + "pub fn extra() { unsafe {} }\n"
+        t0 = time.monotonic()
         change = hygiene._diff_change_from_sources("src/nvidia/src/big.rs", old_src, new_src)
+        elapsed = time.monotonic() - t0
         self.assertEqual(change.old_path, "src/nvidia/src/big.rs")
         self.assertEqual(change.added_lines, {4001})
+        self.assertLess(elapsed, 3.0)
 
 
 if __name__ == "__main__":
