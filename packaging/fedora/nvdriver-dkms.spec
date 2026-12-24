@@ -75,27 +75,72 @@ if command -v dkms >/dev/null 2>&1; then
             dkms_ready=0
         fi
     fi
-    build_ok=0
     if [ "$dkms_ready" -eq 1 ]; then
         force_arg=""
         if [ "${1:-0}" -ge 2 ]; then
             force_arg="--force"
         fi
-        kver="$(uname -r)"
-        if [ -d "/lib/modules/${kver}/build" ]; then
-            if dkms build $force_arg -m nvdriver -v "%{version}" -k "${kver}" && \
-               dkms install $force_arg -m nvdriver -v "%{version}" -k "${kver}"; then
-                build_ok=1
-            else
-                echo "nvdriver-dkms: DKMS build/install for kernel ${kver} did not complete." >&2
-                echo "nvdriver-dkms: ensure kernel-devel-${kver} and the pinned Rust toolchain in root's environment are installed, then run: dkms autoinstall" >&2
+        running_kver="$(uname -r)"
+        target_kvers="$running_kver"
+        seen_kvers=" ${running_kver} "
+        status_ok=1
+        if [ "${1:-0}" -ge 2 ]; then
+            status_out=""
+            status_rc=0
+            status_out="$(dkms status -m nvdriver 2>/dev/null)" || status_rc=$?
+            if [ "$status_rc" -ne 0 ]; then
+                status_ok=0
+                echo "nvdriver-dkms: warning: dkms status -m nvdriver failed (exit ${status_rc}); keeping outgoing version." >&2
+            elif [ -n "$status_out" ]; then
+                if ! extra_kvers="$(printf '%s\n' "$status_out" | LC_ALL=C awk -F',' '
+                    /: installed([[:space:]]|\(|$)/ {
+                        if (NF >= 3 && $1 ~ /\// && $3 ~ /: installed([[:space:]]|\(|$)/) {
+                            k = $2
+                        } else if (NF >= 4 && $1 !~ /\// && $4 ~ /: installed([[:space:]]|\(|$)/) {
+                            k = $3
+                        } else {
+                            bad = 1
+                            next
+                        }
+                        gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+                        if (k == "" || k == "." || k == ".." || k ~ /^-/ || k ~ /[^A-Za-z0-9._+~^-]/) {
+                            bad = 1
+                            next
+                        }
+                        print k
+                    }
+                    END { exit bad + 0 }
+                ')"; then
+                    status_ok=0
+                    echo "nvdriver-dkms: warning: could not parse dkms status -m nvdriver output; keeping outgoing version." >&2
+                else
+                    for extra_kver in $extra_kvers; do
+                        case "$seen_kvers" in
+                            *" $extra_kver "*) continue ;;
+                        esac
+                        seen_kvers="${seen_kvers}${extra_kver} "
+                        target_kvers="${target_kvers} ${extra_kver}"
+                    done
+                fi
             fi
-        else
-            echo "nvdriver-dkms: kernel headers missing for ${kver}; install kernel-devel-${kver} and run: dkms autoinstall" >&2
         fi
+        all_ok=1
+        for kver in $target_kvers; do
+            if [ -d "/lib/modules/${kver}/build" ]; then
+                if ! dkms build $force_arg -m nvdriver -v "%{version}" -k "${kver}" || \
+                   ! dkms install $force_arg -m nvdriver -v "%{version}" -k "${kver}"; then
+                    all_ok=0
+                    echo "nvdriver-dkms: DKMS build/install for kernel ${kver} did not complete." >&2
+                    echo "nvdriver-dkms: ensure kernel-devel-${kver} and the pinned Rust toolchain in root's environment are installed, then run: dkms autoinstall" >&2
+                fi
+            else
+                all_ok=0
+                echo "nvdriver-dkms: kernel headers missing for ${kver}; install kernel-devel-${kver} and run: dkms autoinstall" >&2
+            fi
+        done
         if [ "${1:-0}" -ge 2 ]; then
             marker_val="keep:%{version}"
-            if [ "$build_ok" -eq 1 ]; then
+            if [ "$all_ok" -eq 1 ] && [ "$status_ok" -eq 1 ]; then
                 marker_val="replace:%{version}"
             fi
             tmp_marker="${marker}.tmp.$$"
@@ -207,7 +252,30 @@ if command -v dkms >/dev/null 2>&1; then
                     fi
                     continue
                 fi
-                if dkms status -m nvdriver -v "$rver" 2>/dev/null | grep -q .; then
+                if [ ! -e "%{_usrsrc}/nvdriver-${rver}" ] && [ -d "${retained_src}/${rver}" ] && [ ! -L "${retained_src}/${rver}" ]; then
+                    restore_tmp="%{_usrsrc}/nvdriver-${rver}.restore.$$"
+                    if ! mkdir -p "%{_usrsrc}" || \
+                       ! rm -rf "$restore_tmp" || \
+                       ! cp -a "${retained_src}/${rver}" "$restore_tmp" || \
+                       ! mv "$restore_tmp" "%{_usrsrc}/nvdriver-${rver}"; then
+                        rm -rf "$restore_tmp"
+                        echo "nvdriver-dkms: warning: could not restore retained sources for ${rver}; keeping record for retry." >&2
+                        if ! printf '%s\n' "$rver" >> "$retained_tmp"; then
+                            retained_write_err=1
+                        fi
+                        continue
+                    fi
+                fi
+                status_rc=0
+                rver_status="$(dkms status -m nvdriver -v "$rver" 2>/dev/null)" || status_rc=$?
+                if [ "$status_rc" -ne 0 ]; then
+                    echo "nvdriver-dkms: warning: dkms status -m nvdriver -v ${rver} failed (exit ${status_rc}); keeping source tree for retry." >&2
+                    if ! printf '%s\n' "$rver" >> "$retained_tmp"; then
+                        retained_write_err=1
+                    fi
+                    continue
+                fi
+                if [ -n "$rver_status" ]; then
                     if ! dkms remove -m nvdriver -v "$rver" --all; then
                         echo "nvdriver-dkms: warning: dkms remove -m nvdriver -v ${rver} --all failed; keeping source tree for retry." >&2
                         if ! printf '%s\n' "$rver" >> "$retained_tmp"; then

@@ -309,7 +309,11 @@ class FedoraPackagingTests(unittest.TestCase):
                 'done\n'
                 'case "$cmd" in\n'
                 '  status)\n'
+                '    if [ "${FAKE_DKMS_STATUS_FAIL:-0}" = 1 ]; then exit 1; fi\n'
                 '    if [ "${FAKE_HIDE_STATUS:-0}" = 1 ]; then exit 0; fi\n'
+                '    if [ -n "${FAKE_EXTRA_INSTALLED:-}" ]; then\n'
+                '      printf "%s\\n" "$FAKE_EXTRA_INSTALLED"\n'
+                '    fi\n'
                 '    if [ -n "$ver" ] && [ -f "$STATE/reg-$ver" ]; then\n'
                 '      st="added"\n'
                 '      [ -f "$STATE/inst-$ver" ] && st="installed"\n'
@@ -335,6 +339,7 @@ class FedoraPackagingTests(unittest.TestCase):
                 '    ;;\n'
                 '  remove)\n'
                 '    [ "${FAKE_DKMS_REMOVE_FAIL:-0}" = 1 ] && exit 1\n'
+                f'    if [ "${{FAKE_DKMS_REMOVE_NEEDS_SRC:-0}}" = 1 ] && [ ! -d "{td}/usrsrc/nvdriver-$ver" ]; then exit 1; fi\n'
                 '    rm -f "$STATE/reg-$ver" "$STATE/built-$ver" "$STATE/inst-$ver"\n'
                 '    exit 0\n'
                 '    ;;\n'
@@ -351,13 +356,20 @@ class FedoraPackagingTests(unittest.TestCase):
             usrsrc_dir = Path(td) / "usrsrc"
             usrsrc_dir.mkdir()
 
-            def render(section: str, ver: str, *, headers_dir: Path = fake_headers) -> str:
+            def render(
+                section: str,
+                ver: str,
+                *,
+                headers_dir: Path = fake_headers,
+                modules_root: Path | None = None,
+            ) -> str:
+                hdr_expr = f"{modules_root}/${{kver}}/build" if modules_root is not None else str(headers_dir)
                 return (
                     _extract_spec_section(spec_text, section)
                     .replace("%{version}", ver)
                     .replace("/var/lib/nvdriver-dkms", str(state_dir))
                     .replace("%{_usrsrc}", str(usrsrc_dir))
-                    .replace("/lib/modules/${kver}/build", str(headers_dir))
+                    .replace("/lib/modules/${kver}/build", hdr_expr)
                 )
 
             def reset_state() -> None:
@@ -812,6 +824,114 @@ class FedoraPackagingTests(unittest.TestCase):
             self.assertEqual(res_erase_fail.returncode, 0)
             self.assertIn("warning: dkms remove", res_erase_fail.stderr)
 
+            # 9) Multi-kernel upgrade (A -> B): build/install B for extra installed kernel K2 too.
+            running_kver = subprocess.run(["uname", "-r"], capture_output=True, text=True, check=True).stdout.strip()
+            mods_root = Path(td) / "multi-mods"
+            (mods_root / running_kver / "build").mkdir(parents=True)
+            (mods_root / "6.12.99-extra" / "build").mkdir(parents=True)
+            extra_status = f"nvdriver/{version}, 6.12.99-extra, x86_64: installed"
+
+            reset_state()
+            (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
+            res_mk_ok = subprocess.run(
+                ["sh", "-c", render("post", "9.9.9", modules_root=mods_root), "_", "2"],
+                env=dict(base_env, FAKE_EXTRA_INSTALLED=extra_status),
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_mk_ok.returncode, 0, res_mk_ok.stderr)
+            mk_calls = log_path.read_text(encoding="utf-8")
+            self.assertIn(f"build --force -m nvdriver -v 9.9.9 -k {running_kver}", mk_calls)
+            self.assertIn("build --force -m nvdriver -v 9.9.9 -k 6.12.99-extra", mk_calls)
+            self.assertIn("install --force -m nvdriver -v 9.9.9 -k 6.12.99-extra", mk_calls)
+            self.assertEqual(
+                (state_dir / ".rpm_upgrade_keep").read_text(encoding="utf-8").strip(),
+                "replace:9.9.9",
+            )
+
+            # If K2 lacks headers, dkms status fails, or status output is unparseable/unsafe,
+            # keep outgoing A instead of replace:B. Also verify DKMS 2.x and comma-note formats.
+            for label, status_line in (
+                ("dkms2_4field", f"nvdriver, {version}, 6.12.99-extra, x86_64: installed"),
+                ("dkms3_comma_note", f"nvdriver/{version}, 6.12.99-extra, x86_64: installed (WARNING! a, b)"),
+            ):
+                with self.subTest(multi_kernel_format=label):
+                    reset_state()
+                    (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
+                    res_fmt = subprocess.run(
+                        ["sh", "-c", render("post", "9.9.9", modules_root=mods_root), "_", "2"],
+                        env=dict(base_env, FAKE_EXTRA_INSTALLED=status_line),
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(res_fmt.returncode, 0, res_fmt.stderr)
+                    self.assertIn("build --force -m nvdriver -v 9.9.9 -k 6.12.99-extra", log_path.read_text(encoding="utf-8"))
+                    self.assertEqual(
+                        (state_dir / ".rpm_upgrade_keep").read_text(encoding="utf-8").strip(),
+                        "replace:9.9.9",
+                    )
+
+            shutil.rmtree(mods_root / "6.12.99-extra" / "build")
+            for label, extra_env in (
+                ("missing_k2_headers", {"FAKE_EXTRA_INSTALLED": extra_status}),
+                ("status_fail", {"FAKE_DKMS_STATUS_FAIL": "1"}),
+                ("bad_nf", {"FAKE_EXTRA_INSTALLED": f"nvdriver/{version}, 6.12.99-extra, odd, x86_64: installed"}),
+                ("space_kver", {"FAKE_EXTRA_INSTALLED": f"nvdriver/{version}, 6.12.5 bad, x86_64: installed"}),
+                ("glob_kver", {"FAKE_EXTRA_INSTALLED": f"nvdriver/{version}, 6.12.*, x86_64: installed"}),
+            ):
+                with self.subTest(multi_kernel_preserve=label):
+                    reset_state()
+                    (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
+                    res_mk_keep = subprocess.run(
+                        ["sh", "-c", render("post", "9.9.9", modules_root=mods_root), "_", "2"],
+                        env={**base_env, **extra_env},
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(res_mk_keep.returncode, 0, res_mk_keep.stderr)
+                    self.assertEqual(
+                        (state_dir / ".rpm_upgrade_keep").read_text(encoding="utf-8").strip(),
+                        "keep:9.9.9",
+                    )
+                    preun_mk = subprocess.run(
+                        ["sh", "-c", render("preun", version), "_", "1"],
+                        env=base_env, capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(preun_mk.returncode, 0, preun_mk.stderr)
+                    self.assertTrue((state_dir / f"reg-{version}").exists())
+
+            # 10) Cleanup restores missing /usr/src/nvdriver-<rver> before dkms remove.
+            reset_state()
+            (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
+            (state_dir / "reg-9.9.9").write_text("", encoding="utf-8")
+            (state_dir / ".retained-src" / version).mkdir(parents=True)
+            (state_dir / ".retained-src" / version / "dkms.conf").write_text("ok\n", encoding="utf-8")
+            (state_dir / ".rpm_retained_versions").write_text(f"{version}\n", encoding="utf-8")
+            erase_restore = subprocess.run(
+                ["sh", "-c", render("preun", "9.9.9"), "_", "0"],
+                env=dict(base_env, FAKE_DKMS_REMOVE_NEEDS_SRC="1"),
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(erase_restore.returncode, 0, erase_restore.stderr)
+            self.assertFalse((state_dir / f"reg-{version}").exists())
+            self.assertFalse(old_src.exists())
+            self.assertFalse((state_dir / ".retained-src").exists())
+
+            # 11) Failed dkms status probe during cleanup preserves sources and retry record.
+            reset_state()
+            (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
+            (state_dir / "reg-9.9.9").write_text("", encoding="utf-8")
+            old_src.mkdir()
+            (state_dir / ".retained-src" / version).mkdir(parents=True)
+            (state_dir / ".rpm_retained_versions").write_text(f"{version}\n", encoding="utf-8")
+            erase_stat_fail = subprocess.run(
+                ["sh", "-c", render("preun", "9.9.9"), "_", "0"],
+                env=dict(base_env, FAKE_DKMS_STATUS_FAIL="1"),
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(erase_stat_fail.returncode, 0)
+            self.assertIn("dkms status -m nvdriver", erase_stat_fail.stderr)
+            self.assertTrue(old_src.is_dir())
+            self.assertTrue((state_dir / ".retained-src" / version).is_dir())
+            self.assertIn(version, (state_dir / ".rpm_retained_versions").read_text(encoding="utf-8").splitlines())
+
     def test_readme_uses_isolated_build_dir_and_valid_sh(self) -> None:
         readme = (FEDORA_DIR / "README.md").read_text(encoding="utf-8")
         self.assertIn("mktemp -d", readme)
@@ -819,8 +939,10 @@ class FedoraPackagingTests(unittest.TestCase):
         self.assertIn("systemd-rpm-macros", readme)
         self.assertIn("rpm -q --qf '%{VERSION}\\n' nvdriver-dkms", readme)
         self.assertIn("kernel-devel-$(uname -r)", readme)
+        self.assertIn("dkms add -m nvdriver", readme)
         self.assertIn("Missing headers for kernel", readme)
         self.assertIn("findmnt -rn -o TARGET,SOURCE | grep '^/dev/nvidia'", readme)
+        self.assertIn("--unbind --only", readme)
         self.assertNotIn("{SOURCES,SPECS}", readme)
         blocks = re.findall(r"```sh\n(.*?)```", readme, re.DOTALL)
         self.assertTrue(blocks, "README.md should contain sh code blocks")
@@ -830,10 +952,10 @@ class FedoraPackagingTests(unittest.TestCase):
         for required in ("LICENSE", "dkms.conf", "install.sh", "Makefile", "Cargo.toml", "src", "kernel-open", "tools"):
             self.assertIn(required, blocks[0])
 
-        # Functional test of the key-rotation rebuild loop in README.md.
+        # Functional test of the key-rotation rebuild loop in README.md (including spaces in path).
         loop_block = next(b for b in blocks if "/lib/modules/*" in b)
         with tempfile.TemporaryDirectory() as td:
-            mods_dir = Path(td) / "modules"
+            mods_dir = Path(td) / "mod dir"
             mods_dir.mkdir()
             bin_dir = Path(td) / "bin"
             bin_dir.mkdir()
@@ -845,14 +967,25 @@ class FedoraPackagingTests(unittest.TestCase):
             )
             (bin_dir / "sudo").chmod(0o755)
             env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', os.defpath)}")
-            rendered_loop = loop_block.replace("/lib/modules/*", f"{mods_dir}/*")
+            rendered_loop = loop_block.replace("/lib/modules/*", f'"{mods_dir}"/*')
 
             empty = subprocess.run(["sh", "-c", rendered_loop], env=env, capture_output=True, text=True, check=False)
             self.assertNotEqual(empty.returncode, 0)
             self.assertIn("No installed kernels found", empty.stderr)
 
+            (mods_dir / "6.12.0-stale").mkdir()  # No vmlinuz/modules.dep -> skipped as stale.
             (mods_dir / "6.12.1-ok" / "build").mkdir(parents=True)
+            (mods_dir / "6.12.1-ok" / "vmlinuz").write_text("", encoding="utf-8")
+            stale_skipped = subprocess.run(["sh", "-c", rendered_loop], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(stale_skipped.returncode, 0, stale_skipped.stderr)
+            self.assertNotIn("6.12.0-stale", stale_skipped.stderr)
+            stale_calls = log_path.read_text(encoding="utf-8")
+            self.assertIn("dkms build -m nvdriver -v 0.4.0 --force -k 6.12.1-ok", stale_calls)
+            self.assertNotIn("6.12.0-stale", stale_calls)
+
+            log_path.write_text("", encoding="utf-8")
             (mods_dir / "6.12.2-missing").mkdir()
+            (mods_dir / "6.12.2-missing" / "modules.dep").write_text("", encoding="utf-8")
             mixed = subprocess.run(["sh", "-c", rendered_loop], env=env, capture_output=True, text=True, check=False)
             self.assertNotEqual(mixed.returncode, 0)
             self.assertIn("Missing headers for kernel 6.12.2-missing", mixed.stderr)
@@ -860,6 +993,7 @@ class FedoraPackagingTests(unittest.TestCase):
             self.assertIn("dkms build -m nvdriver -v 0.4.0 --force -k 6.12.1-ok", calls)
             self.assertIn("dkms install -m nvdriver -v 0.4.0 --force -k 6.12.1-ok", calls)
             self.assertNotIn("6.12.2-missing", calls)
+            self.assertNotIn("6.12.0-stale", calls)
 
     def test_rpmspec_parse_if_available(self) -> None:
         rpmspec = shutil.which("rpmspec")

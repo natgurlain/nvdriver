@@ -67,7 +67,10 @@ Clean up the temporary build directory afterwards:
   use the default DKMS signing certificate created on the first DKMS build
   (typically `/var/lib/dkms/mok.pub`). If headers were missing or the initial
   build failed, install `"kernel-devel-$(uname -r)"` (e.g.
-  `sudo dnf install "kernel-devel-$(uname -r)"`) and run `sudo dkms autoinstall` first;
+  `sudo dnf install "kernel-devel-$(uname -r)"`), run
+  `sudo dkms add -m nvdriver -v "$(rpm -q --qf '%{VERSION}\n' nvdriver-dkms)"`
+  if `dkms status -m nvdriver` shows no entry, and then run
+  `sudo dkms autoinstall` first;
   verify the build succeeded (`dkms status -m nvdriver`) and that the `.pub`
   certificate exists before running `sudo mokutil --import /var/lib/dkms/mok.pub`
   and completing MokManager enrollment on reboot. If you change the signing key
@@ -81,6 +84,7 @@ Clean up the temporary build directory afterwards:
     missing=0
     for kdir in /lib/modules/*; do
       [ -d "$kdir" ] || continue
+      [ -f "${kdir}/vmlinuz" ] || [ -f "${kdir}/modules.dep" ] || continue
       found=1
       kver="${kdir##*/}"
       if [ ! -d "${kdir}/build" ]; then
@@ -101,8 +105,11 @@ Clean up the temporary build directory afterwards:
   )
   ```
 
-  (If a previous version-changing upgrade left an older DKMS version retained,
-  check `dkms status -m nvdriver` and substitute that version.)
+  (Directories without `vmlinuz` or `modules.dep` are skipped as stale
+  leftovers; you can also rebuild a single kernel with `-k <kver>` or remove
+  confirmed stale directories. If a previous version-changing upgrade left an
+  older DKMS version retained, check `dkms status -m nvdriver` and substitute
+  that version.)
 
   See [docs/INSTALL.md](../../docs/INSTALL.md) for details.
 
@@ -124,8 +131,15 @@ If you previously ran `sudo bash tools/bind_dev_nodes.sh --bind`, inspect your
 current `/dev/nvidia*` mount sources first (for example with
 `findmnt -rn -o TARGET,SOURCE | grep '^/dev/nvidia'`), because
 `tools/bind_dev_nodes.sh --unbind` unmounts matching aliases without checking
-their source and could detach unrelated mounts. Once confirmed, run it from the
-source checkout before removing the package:
+their source and could detach unrelated mounts. If unrelated `/dev/nvidia*`
+mounts are present, selectively unmount only the confirmed nvdriver aliases:
+
+```sh
+sudo bash tools/bind_dev_nodes.sh --unbind --only nvidiactl nvidia-uvm nvidia-modeset nvidia0
+```
+
+(Adjust the alias list to match only the confirmed nvdriver mounts.) Otherwise,
+once confirmed, run it from the source checkout before removing the package:
 
 ```sh
 sudo bash tools/bind_dev_nodes.sh --unbind
