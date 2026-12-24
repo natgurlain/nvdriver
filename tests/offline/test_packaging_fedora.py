@@ -413,6 +413,7 @@ class FedoraPackagingTests(unittest.TestCase):
                     _extract_spec_section(spec_text, section)
                     .replace("%{version}", ver)
                     .replace("/var/lib/nvdriver-dkms", str(state_dir))
+                    .replace("/etc/dkms", str(state_dir / "etc"))
                     .replace("/var/lib/dkms", str(state_dir / "cache"))
                     .replace("%{_usrsrc}", str(usrsrc_dir))
                     .replace("/lib/modules/${kver}/build", hdr_expr)
@@ -502,6 +503,27 @@ class FedoraPackagingTests(unittest.TestCase):
                         self.assertIn(f"build --force -m nvdriver -v {version}", calls)
                         self.assertIn(f"install --force -m nvdriver -v {version}", calls)
                         self.assertFalse(list(state_dir.glob("rollback.*")))
+
+            # A drop-in overrides framework.conf for both the backup and rollback checks.
+            for dynamic in (False, True):
+                with self.subTest(dynamic_tree=dynamic):
+                    reset_state()
+                    dropins = state_dir / "etc/framework.conf.d"
+                    dropins.mkdir(parents=True)
+                    (dropins.parent / "framework.conf").write_text('dkms_tree="/unused"\n')
+                    (dropins / "10-first.conf").write_text("dkms_tree=/also-unused\n")
+                    tree = "$(false)" if dynamic else str(state_dir / "cache")
+                    (dropins / "90-last.conf").write_text(f'dkms_tree="{tree}" # override\n')
+                    (state_dir / f"reg-{version}").touch()
+                    (state_dir / f"inst-{version}").touch()
+                    script = render("post", version).replace(str(state_dir / "cache"), "/unused-default")
+                    res = subprocess.run(
+                        ["sh", "-c", script, "_", "2"], env=dict(base_env, FAKE_DKMS_INSTALL_FAIL="1"),
+                        capture_output=True, text=True, check=True,
+                    )
+                    self.assertEqual((state_dir / "restored").exists(), not dynamic, res.stderr)
+                    self.assertEqual("build --force" in log_path.read_text(), not dynamic)
+                    self.assertFalse(list(state_dir.glob("rollback.*")), res.stderr)
 
             # 4) Same-version release upgrade with build failure, install failure, or missing headers
             # keeps registration via keep:%{version} without a "preserving DKMS version" warning.

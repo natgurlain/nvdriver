@@ -64,6 +64,8 @@ install -D -m 0644 "%{SOURCE1}" "%{buildroot}%{_sysconfdir}/modprobe.d/nvdriver.
 
 %post
 if command -v dkms >/dev/null 2>&1; then
+    # Keep DKMS's drop-in order and status messages consistent with the verifier.
+    export LC_ALL=C
     state_dir="/var/lib/nvdriver-dkms"
     marker="${state_dir}/.rpm_upgrade_keep"
     rm -f "$marker"
@@ -130,11 +132,36 @@ if command -v dkms >/dev/null 2>&1; then
 import os
 from pathlib import Path
 import re
+import shlex
 import sys
 import tarfile
 
 archive, version, kernel = sys.argv[1:]
-tree = Path("/var/lib/dkms/nvdriver") / version
+# Read literal assignments in DKMS order without executing configuration as root.
+config = Path("/etc/dkms")
+cache = "/var/lib/dkms"
+for path in [config / "framework.conf", *sorted((config / "framework.conf.d").glob("*.conf"))]:
+    if path.name.startswith(".") or not path.exists():
+        continue
+    lines = [line.strip() for line in path.read_text().splitlines() if not line.lstrip().startswith("#")]
+    if not any("dkms_tree" in line for line in lines):
+        continue
+    for line in lines:
+        if not line:
+            continue
+        if not re.match(r"(?:export\s+)?\w+=", line) or line.endswith("\\"):
+            sys.exit("Cannot determine DKMS cache directory: " + str(path))
+        if "dkms_tree" not in line:
+            continue
+        fields = shlex.split(line, comments=True)
+        if fields[:1] == ["export"]:
+            fields = fields[1:]
+        if len(fields) != 1 or not fields[0].startswith("dkms_tree="):
+            sys.exit("Cannot determine DKMS cache directory: " + str(path))
+        cache = fields[0].split("=", 1)[1]
+        if not cache.startswith("/") or any(c in cache for c in "$`;|&<>"):
+            sys.exit("Expected a literal absolute dkms_tree in " + str(path))
+tree = Path(cache) / "nvdriver" / version
 relative = Path(kernel) / os.uname().machine / "module"
 conf = tree / "source/dkms.conf"
 names = re.findall(r'^BUILT_MODULE_NAME\[\d+\]="(\w+)"$', conf.read_text(), re.M)

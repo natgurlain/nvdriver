@@ -117,10 +117,12 @@ Clean up the temporary build directory afterwards:
 ## If an upgrade fails
 
 Before rebuilding the same DKMS version, the RPM checks a backup against
-each kernel's module cache in `/var/lib/dkms`. If it cannot verify the backup
-(including when the cache is elsewhere), it skips that kernel. If the rebuild
-or installation fails, it tries to
-restore that kernel's previous modules. If rollback also fails, keep the
+each kernel's module cache. It uses `/var/lib/dkms` by default and reads
+literal absolute `dkms_tree` paths from `/etc/dkms/framework.conf` and then
+`/etc/dkms/framework.conf.d/*.conf` in order. If the path requires shell
+expansion or the backup fails verification, the RPM skips that kernel.
+If the rebuild or installation fails, it tries to restore that kernel's
+previous modules and checks the restored cache. If rollback also fails, keep the
 backup named in the error message under `/var/lib/nvdriver-dkms/rollback.*`.
 Fix the cause of the failure, then run the forced rebuild and install
 procedure above and verify each affected kernel **before rebooting**.
