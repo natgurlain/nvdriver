@@ -507,6 +507,10 @@ class FedoraPackagingTests(unittest.TestCase):
             # A drop-in overrides framework.conf for both the backup and rollback checks.
             for assignment, rebuild in (
                 (f'dkms_tree="{state_dir}/cache" # override', True),
+                (f'dkms_tree="{state_dir}/dir:~/../cache"', True),
+                (f"dkms_tree='{state_dir}/dir:~/../cache'", True),
+                (f'dkms_tree={state_dir}/dir:\\~/../cache', True),
+                (f'dkms_tree={state_dir}/dir:~/../cache', False),
                 (f'export dkms_tree={state_dir}/dir#x/../cache # override', True),
                 (f'dkms_tree="{state_dir}/cache"\nmok_signing_key="$dkms_tree/mok.key"', True),
                 (f'dkms_tree={state_dir}/cache\nmok_signing_key=$(printf /etc/dkms/mok.key)', True),
@@ -537,6 +541,7 @@ class FedoraPackagingTests(unittest.TestCase):
                 with self.subTest(assignment=assignment):
                     reset_state()
                     (state_dir / "dir#x").mkdir()
+                    (state_dir / "dir:~").mkdir()
                     dropins = state_dir / "etc/framework.conf.d"
                     dropins.mkdir(parents=True)
                     (dropins.parent / "framework.conf").write_text('dkms_tree="/unused"\n')
@@ -968,6 +973,7 @@ class FedoraPackagingTests(unittest.TestCase):
             mods_root = Path(td) / "multi-mods"
             (mods_root / running_kver / "build").mkdir(parents=True)
             (mods_root / "6.12.99-extra" / "build").mkdir(parents=True)
+            (mods_root / "6.12.0-local@host" / "build").mkdir(parents=True)
             extra_status = f"nvdriver/{version}, 6.12.99-extra, x86_64: installed"
 
             for load_fail in ("0", "1"):
@@ -1002,7 +1008,8 @@ class FedoraPackagingTests(unittest.TestCase):
             (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
             res_mk_ok = subprocess.run(
                 ["sh", "-c", render("post", "9.9.9", modules_root=mods_root), "_", "2"],
-                env=dict(base_env, FAKE_EXTRA_INSTALLED=extra_status),
+                env=dict(base_env, FAKE_EXTRA_INSTALLED=extra_status +
+                         f"\nnvdriver/{version}, 6.12.0-local@host, x86_64: installed"),
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(res_mk_ok.returncode, 0, res_mk_ok.stderr)
@@ -1010,6 +1017,7 @@ class FedoraPackagingTests(unittest.TestCase):
             self.assertIn(f"build --force -m nvdriver -v 9.9.9 -k {running_kver}", mk_calls)
             self.assertIn("build --force -m nvdriver -v 9.9.9 -k 6.12.99-extra", mk_calls)
             self.assertIn("install --force -m nvdriver -v 9.9.9 -k 6.12.99-extra", mk_calls)
+            self.assertIn("install --force -m nvdriver -v 9.9.9 -k 6.12.0-local@host", mk_calls)
             self.assertEqual(
                 (state_dir / ".rpm_upgrade_keep").read_text(encoding="utf-8").strip(),
                 "replace:9.9.9",
@@ -1044,6 +1052,7 @@ class FedoraPackagingTests(unittest.TestCase):
                 ("space_kver", {"FAKE_EXTRA_INSTALLED": f"nvdriver/{version}, 6.12.5 bad, x86_64: installed"}),
                 ("glob_kver", {"FAKE_EXTRA_INSTALLED": f"nvdriver/{version}, 6.12.*, x86_64: installed"}),
                 ("unsafe_version", {"FAKE_EXTRA_INSTALLED": "nvdriver/../bad, 6.12.0, x86_64: installed"}),
+                ("at_in_version", {"FAKE_EXTRA_INSTALLED": "nvdriver/1@host, 6.12.0, x86_64: installed"}),
             ):
                 with self.subTest(multi_kernel_preserve=label):
                     reset_state()
@@ -1158,7 +1167,7 @@ class FedoraPackagingTests(unittest.TestCase):
                     ["sh", "-c", repair], env=dict(env, KVER=kver, VERSIONS=versions), capture_output=True, text=True
                 )
 
-            for kver in ("", "..", "../6.12.1-ok", "6.12.0-stale", "6.12.2-missing"):
+            for kver in ("", "..", "../6.12.1-ok", "--help", "6.12.0-stale", "6.12.2-missing"):
                 self.assertNotEqual(run(kver).returncode, 0, kver)
             self.assertNotEqual(run("6.12.1-ok", "0.4.0\n0.3.0").returncode, 0)
             self.assertFalse(log_path.exists())
@@ -1170,6 +1179,10 @@ class FedoraPackagingTests(unittest.TestCase):
             self.assertNotIn("6.12.2-missing", calls)
             self.assertNotIn("6.12.0-stale", calls)
             self.assertNotIn("6.12.3-other", calls)
+            (mods_dir / "6.12.1-ok").rename(mods_dir / "6.12.0-local@host")
+            result = run("6.12.0-local@host")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("dkms install -m nvdriver -v 0.4.0 --force -k 6.12.0-local@host", log_path.read_text())
 
     def test_rpmspec_parse_if_available(self) -> None:
         rpmspec = shutil.which("rpmspec")

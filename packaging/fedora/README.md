@@ -79,7 +79,7 @@ Clean up the temporary build directory afterwards:
   ```sh
   (
     case "${KVER:-}" in
-      ''|.|..|-*|*[!A-Za-z0-9._+~^-]*) echo "Select one kernel release in KVER." >&2; exit 1 ;;
+      ''|.|..|-*|*[!A-Za-z0-9._+~^@-]*) echo "Select one kernel release in KVER." >&2; exit 1 ;;
     esac
     kdir="/lib/modules/$KVER"
     if [ ! -f "$kdir/vmlinuz" ] && [ ! -f "$kdir/modules.dep" ]; then

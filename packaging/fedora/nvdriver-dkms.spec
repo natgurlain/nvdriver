@@ -111,14 +111,14 @@ if command -v dkms >/dev/null 2>&1; then
                         }
                         gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
                         gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
-                        if (!valid(k) || !valid(v) || (k in seen && seen[k] != v)) {
+                        if (!valid(k) || !valid(v) || v ~ /@/ || (k in seen && seen[k] != v)) {
                             bad = 1
                             next
                         }
                         if (!(k in seen)) print k ":" v
                         seen[k] = v
                     }
-                    function valid(s) { return s != "" && s != "." && s != ".." && s !~ /^-/ && s !~ /[^A-Za-z0-9._+~^-]/ }
+                    function valid(s) { return s != "" && s != "." && s != ".." && s !~ /^-/ && s !~ /[^A-Za-z0-9._+~^@-]/ }
                     END { exit bad + 0 }
                 ')"; then
                     status_ok=0
@@ -139,7 +139,7 @@ import tarfile
 archive, version, kernel = sys.argv[1:]
 
 # Scan one assignment word, without evaluating substitutions in unrelated settings.
-def value_end(text, pos):
+def value_end(text, pos, *, cache_path):
     ends = []
     while pos < len(text):
         ch = text[pos]
@@ -150,6 +150,8 @@ def value_end(text, pos):
             pass
         elif ch == "\\":
             pos += 1
+        elif cache_path and not ends and text.startswith(":~", pos):
+            raise ValueError("expected a literal dkms_tree")
         elif text.startswith(("$((", "${dkms_tree=", "${dkms_tree:=", "${dkms_tree["), pos):
             # Arithmetic and parameter assignments can change dkms_tree in this shell.
             raise ValueError("unsupported assignment expansion")
@@ -188,15 +190,16 @@ def read_cache(path, cache):
         assignment = re.compile(r"(?:export[ \t]+)?([a-zA-Z_]\w*)=").match(text, pos)
         if not assignment:
             raise ValueError("expected an assignment")
-        end = value_end(text, assignment.end())
+        cache_path = assignment[1] == "dkms_tree"
+        end = value_end(text, assignment.end(), cache_path=cache_path)
         # A comment starts between words, never inside a path like /var/lib/dkms#x.
         tail = re.compile(r"(?:[ \t]+(?:#[^\n]*)?)?(?:\n|\Z)").match(text, end)
         if not tail:
             raise ValueError("expected one assignment per line")
         pos = tail.end()
-        if assignment[1] == "dkms_tree":
+        if cache_path:
             value = text[assignment.end():end]
-            if any(c in value for c in "$`\n") or ":~" in value:
+            if any(c in value for c in "$`\n"):
                 raise ValueError("expected a literal dkms_tree")
             cache, = shlex.split(value)
             if not cache.startswith("/"):
