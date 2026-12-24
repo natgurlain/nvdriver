@@ -2549,9 +2549,60 @@ class RustHygieneTests(unittest.TestCase):
         )
         self.assertEqual(hygiene.scan_source("src/nvidia/src/a.rs", neg_src, rule="banned"), [])
 
+        fn_ptr_cases = [
+            (
+                "struct S(\n"
+                "    #[cfg(test)] fn(),\n"
+                "    [u8; u32::from_le_bytes([1, 0, 0, 0]) as usize],\n"
+                ");\n",
+                [(3, "from_le_bytes")],
+            ),
+            (
+                "struct S(\n"
+                '    #[cfg(test)] unsafe extern "C" fn(),\n'
+                "    [u8; u32::from_le_bytes([1, 0, 0, 0]) as usize],\n"
+                ");\n",
+                [(3, "from_le_bytes")],
+            ),
+            (
+                "struct S(\n"
+                "    #[cfg(test)] for<'a> fn(&'a u8),\n"
+                "    [u8; u32::from_le_bytes([1, 0, 0, 0]) as usize],\n"
+                ");\n",
+                [(3, "from_le_bytes")],
+            ),
+        ]
+        for idx, (src, expected) in enumerate(fn_ptr_cases):
+            with self.subTest(fn_ptr_case=idx):
+                findings = hygiene.scan_source("src/nvidia/src/a.rs", src, rule="banned")
+                self.assertEqual([(f.line, f.check) for f in findings], expected)
+
+        extern_fn_src = (
+            "#[cfg(test)]\n"
+            'unsafe extern "C" fn helper(a: &mut [u8]) { a.fill(0); }\n'
+        )
+        self.assertEqual(hygiene.scan_source("src/nvidia/src/a.rs", extern_fn_src, rule="banned"), [])
+
+    def test_cfg_test_generic_scope_tracking_scales_linearly(self):
+        top_level_src = (
+            "".join(f"#[cfg(test)] fn t{i}() {{}}\n" for i in range(1000))
+            + "pub fn prod(p: *const u8) -> u8 { unsafe { *p } }\n"
+        )
+        generic_params = ", ".join(f"#[cfg(test)] T{i}" for i in range(400))
+        generic_src = f"pub fn f<{generic_params}>(p: *const u8) -> u8 {{ unsafe {{ *p }} }}\n"
+
+        t0 = time.monotonic()
+        top_findings = hygiene.scan_source("src/nvidia/src/a.rs", top_level_src, rule="safety")
+        gen_findings = hygiene.scan_source("src/nvidia/src/a.rs", generic_src, rule="safety")
+        elapsed = time.monotonic() - t0
+
+        self.assertEqual([(f.line, f.check) for f in top_findings], [(1001, "missing_safety_comment")])
+        self.assertEqual([(f.line, f.check) for f in gen_findings], [(1, "missing_safety_comment")])
+        self.assertLess(elapsed, 1.5)
+
     def test_rhs_str_eq_ignores_method_calls_and_indexing(self):
         neg_src = (
-            "pub fn f(n: usize, b: u8, x: u32) {\n"
+            "pub fn f(n: usize, b: u8, x: u32, addr: usize, ptr: *const str) {\n"
             '    let _ = n == "abc".len();\n'
             '    let _ = n == ("abc").len();\n'
             '    let _ = n == ("abc".len());\n'
@@ -2561,22 +2612,32 @@ class RustHygieneTests(unittest.TestCase):
             '    let _ = n == "abc"\n'
             "        .len();\n"
             '    let _ = x == ("abc", 1).1;\n'
+            '    let _ = addr == "abc" as *const str as *const u8 as usize;\n'
+            '    let _ = ptr == "abc" as *const str;\n'
+            '    let _ = addr == ("abc") as *const str as *const u8 as usize;\n'
+            '    let _ = addr == "abc" as *const str as *const u8 as usize & 0xff;\n'
             "}\n"
         )
         self.assertEqual(hygiene.scan_source("src/nvidia/src/a.rs", neg_src, rule="banned"), [])
 
         pos_src = (
-            "pub fn f(s: &str) {\n"
+            "pub fn f(s: &str, bs: &[u8]) {\n"
             '    let _ = (s == "abc").then_some(1);\n'
             '    let _ = (s == ("abc")).then_some(1);\n'
             '    let _ = s == "abc";\n'
             '    let _ = s != ("abc");\n'
+            '    let _ = s == "abc"..false;\n'
+            '    let _ = s == "abc"..=false;\n'
+            '    let _ = s == ("abc")..false;\n'
+            '    let _ = s == "abc" as &str;\n'
+            '    let _ = s == "abc" as &\'static str;\n'
+            '    let _ = bs == b"abc" as &[u8];\n'
             "}\n"
         )
         findings = hygiene.scan_source("src/nvidia/src/a.rs", pos_src, rule="banned")
         self.assertEqual(
             [(f.line, f.check) for f in findings],
-            [(2, "str_eq"), (3, "str_eq"), (4, "str_eq"), (5, "str_eq")],
+            [(ln, "str_eq") for ln in range(2, 12)],
         )
 
     def test_multiline_block_safety_preceded_by_code_rejected(self):

@@ -363,6 +363,12 @@ def _skip_rust_item_header(masked: str, idx: int) -> tuple[str, int] | None:
         if tok in ("async", "unsafe", "default", "const"):
             continue
         if tok in item_keywords:
+            if tok == "fn":
+                p = i
+                while p < n and masked[p].isspace():
+                    p += 1
+                if _match_rust_ident(masked, p) is None:
+                    return None
             return tok, i
         return None
     return None
@@ -440,86 +446,46 @@ def _find_matching_delim(masked: str, start: int, open_ch: str, close_ch: str) -
     return n
 
 
-def _is_in_generic_param_list(masked: str, attr_start: int) -> bool:
-    """Return True if `attr_start` appears directly inside a generic parameter list `<...>`."""
-    paren = 0
-    brack = 0
-    brace = 0
-    angle = 0
-    j = attr_start - 1
-    while j >= 0:
-        c = masked[j]
-        if c == ")":
-            paren += 1
-        elif c == "(":
-            if paren == 0:
-                return False
-            paren -= 1
-        elif c == "]":
-            brack += 1
-        elif c == "[":
-            if brack == 0:
-                return False
-            brack -= 1
-        elif c == "}":
-            brace += 1
-        elif c == "{":
-            if brace == 0:
-                return False
-            brace -= 1
-        elif paren == 0 and brack == 0 and brace == 0:
-            if c == ";":
-                return False
-            if c == ">" and j > 0 and masked[j - 1] in ("-", "="):
-                j -= 2
-                continue
-            if c == ">":
-                angle += 1
-            elif c == "<":
-                if angle > 0:
-                    angle -= 1
-                else:
-                    p = j - 1
-                    while p >= 0 and masked[p].isspace():
-                        p -= 1
-                    if p >= 1 and masked[p - 1 : p + 1] == "::":
-                        return True
-                    if p < 0:
-                        return False
-                    ident = _scan_rust_ident_backward(masked, p + 1)
-                    if ident is None:
-                        return False
-                    word_start, full_start, is_raw = ident
-                    word = masked[word_start : p + 1]
-                    if not is_raw and word in ("impl", "for"):
-                        return True
-                    q = full_start - 1
-                    while q >= 0 and masked[q].isspace():
-                        q -= 1
-                    if q < 0:
-                        return False
-                    prev_ident = _scan_rust_ident_backward(masked, q + 1)
-                    if prev_ident is None:
-                        return False
-                    prev_word_start, _, prev_is_raw = prev_ident
-                    prev_word = masked[prev_word_start : q + 1]
-                    return (not prev_is_raw) and prev_word in (
-                        "fn",
-                        "struct",
-                        "enum",
-                        "trait",
-                        "union",
-                        "type",
-                    )
-        j -= 1
-    return False
+def _is_generic_param_open(masked: str, idx: int) -> bool:
+    """Return True if `<` at `idx` immediately opens a generic parameter or turbofish list."""
+    p = idx - 1
+    while p >= 0 and masked[p].isspace():
+        p -= 1
+    if p >= 1 and masked[p - 1 : p + 1] == "::":
+        return True
+    if p < 0:
+        return False
+    ident = _scan_rust_ident_backward(masked, p + 1)
+    if ident is None:
+        return False
+    word_start, full_start, is_raw = ident
+    word = masked[word_start : p + 1]
+    if not is_raw and word in ("impl", "for"):
+        return True
+    q = full_start - 1
+    while q >= 0 and masked[q].isspace():
+        q -= 1
+    if q < 0:
+        return False
+    prev_ident = _scan_rust_ident_backward(masked, q + 1)
+    if prev_ident is None:
+        return False
+    prev_word_start, _, prev_is_raw = prev_ident
+    prev_word = masked[prev_word_start : q + 1]
+    return (not prev_is_raw) and prev_word in (
+        "fn",
+        "struct",
+        "enum",
+        "trait",
+        "union",
+        "type",
+    )
 
 
 def _find_annotated_item_end(
-    masked: str, start: int, *, attr_start: int | None = None
+    masked: str, start: int, *, in_generic_param: bool = False
 ) -> int:
     """Return the end offset of the item/field/statement starting at `start`."""
-    in_generic_param = attr_start is not None and _is_in_generic_param_list(masked, attr_start)
     n = len(masked)
     j = start
     while j < n:
@@ -542,8 +508,18 @@ def _find_annotated_item_end(
     m_head = _IDENT_RE.match(masked, head_start)
     head_kw = m_head.group(0) if (not is_item and m_head is not None) else None
     is_control_flow = head_kw in {"if", "while", "match", "for"}
-    in_pattern = head_kw == "for"
-    prev_starts_expr = head_kw in {"if", "while", "match"}
+    if head_kw == "for" and m_head is not None:
+        p = m_head.end()
+        while p < n and masked[p].isspace():
+            p += 1
+        if p < n and masked[p] == "<":
+            q = p + 1
+            while q < n and masked[q].isspace():
+                q += 1
+            if q < n and masked[q] == "'":
+                is_control_flow = False
+    in_pattern = is_control_flow and head_kw == "for"
+    prev_starts_expr = is_control_flow and head_kw in {"if", "while", "match"}
     prev_was_colon2 = False
     paren = 0
     brack = 0
@@ -717,17 +693,68 @@ def mask_cfg_test_items(masked: str) -> str:
                 chars[k] = " "
 
     brace_stack: list[int] = []
+    delim_stack: list[tuple[str, int]] = []
     while i < n:
-        if chars[i] == "{":
+        c = chars[i]
+        nxt = chars[i + 1] if i + 1 < n else ""
+        if c == "{":
             brace_stack.append(i)
+            delim_stack.append(("{", i))
             i += 1
             continue
-        if chars[i] == "}":
+        if c == "}":
+            while delim_stack and delim_stack[-1][0] == "<":
+                delim_stack.pop()
+            if delim_stack and delim_stack[-1][0] == "{":
+                delim_stack.pop()
             if brace_stack:
                 brace_stack.pop()
             i += 1
             continue
-        if chars[i] == "#" and i + 1 < n:
+        if c == "(":
+            delim_stack.append(("(", i))
+            i += 1
+            continue
+        if c == ")":
+            while delim_stack and delim_stack[-1][0] == "<":
+                delim_stack.pop()
+            if delim_stack and delim_stack[-1][0] == "(":
+                delim_stack.pop()
+            i += 1
+            continue
+        if c == "[":
+            delim_stack.append(("[", i))
+            i += 1
+            continue
+        if c == "]":
+            while delim_stack and delim_stack[-1][0] == "<":
+                delim_stack.pop()
+            if delim_stack and delim_stack[-1][0] == "[":
+                delim_stack.pop()
+            i += 1
+            continue
+        if c == ";":
+            while delim_stack and delim_stack[-1][0] == "<":
+                delim_stack.pop()
+            i += 1
+            continue
+        if c in ("-", "=") and nxt == ">":
+            i += 2
+            continue
+        if c == "<":
+            if nxt in ("<", "=") and not (delim_stack and delim_stack[-1][0] == "<"):
+                i += 2
+                continue
+            if (delim_stack and delim_stack[-1][0] == "<") or _is_generic_param_open(masked, i):
+                delim_stack.append(("<", i))
+            i += 1
+            continue
+        if c == ">":
+            if delim_stack and delim_stack[-1][0] == "<":
+                delim_stack.pop()
+            i += 1
+            continue
+        if c == "#" and i + 1 < n:
             inner = False
             bracket = i + 1
             while bracket < n and chars[bracket].isspace():
@@ -749,7 +776,10 @@ def mask_cfg_test_items(masked: str) -> str:
                             continue
                         blank(i, n)
                         break
-                    item_end = _find_annotated_item_end(masked, end_attr + 1, attr_start=i)
+                    in_generic_param = bool(delim_stack) and delim_stack[-1][0] == "<"
+                    item_end = _find_annotated_item_end(
+                        masked, end_attr + 1, in_generic_param=in_generic_param
+                    )
                     blank(i, item_end)
                     i = item_end
                     continue
@@ -834,6 +864,76 @@ _RHS_STR_EQ_START_RE = re.compile(
 _UNSAFE_KW_RE = re.compile(r"(?<!r#)\bunsafe\b")
 
 
+_TYPE_MODIFIER_KEYWORDS = frozenset(
+    {"const", "mut", "dyn", "impl", "unsafe", "extern", "fn", "for"}
+)
+
+
+def _is_non_ref_as_cast(prod: str, idx: int) -> bool:
+    """Return True if `prod[idx:]` starts an `as <Type>` cast chain whose final type is non-ref."""
+    n = len(prod)
+    p = idx
+    last_type = ""
+    while True:
+        while p < n and prod[p].isspace():
+            p += 1
+        end_as = _match_rust_ident(prod, p)
+        if end_as is None or prod[p:end_as] != "as":
+            break
+        p = end_as
+        while p < n and prod[p].isspace():
+            p += 1
+        type_start = p
+        seen_atom = False
+        while p < n:
+            ch = prod[p]
+            nxt = prod[p + 1] if p + 1 < n else ""
+            if ch.isspace():
+                p += 1
+                continue
+            if ch in "([{<":
+                close_ch = ")" if ch == "(" else ("]" if ch == "[" else ("}" if ch == "{" else ">"))
+                end_idx = _find_matching_delim(prod, p, ch, close_ch)
+                if end_idx >= n:
+                    p = n
+                    break
+                p = end_idx + 1
+                seen_atom = True
+                continue
+            if ch == "-" and nxt == ">":
+                p += 2
+                seen_atom = False
+                continue
+            if ch in ";,}{=!|^+-%?.":
+                break
+            if ch == "/" and nxt != "*":
+                break
+            if ch == "&" and (nxt == "&" or seen_atom):
+                break
+            if ch == "*" and seen_atom:
+                break
+            end_tok = _match_rust_ident(prod, p)
+            if end_tok is not None:
+                tok = prod[p:end_tok]
+                if tok == "as" and seen_atom:
+                    break
+                if tok not in _TYPE_MODIFIER_KEYWORDS:
+                    seen_atom = True
+                p = end_tok
+                continue
+            p += 1
+        last_type = prod[type_start:p].strip()
+        if not last_type:
+            return False
+    if not last_type:
+        return False
+    while last_type.startswith("(") and last_type.endswith(")"):
+        if _find_matching_delim(last_type, 0, "(", ")") != len(last_type) - 1:
+            break
+        last_type = last_type[1:-1].strip()
+    return not last_type.startswith("&")
+
+
 def _iter_rhs_str_eq_spans(prod: str) -> list[tuple[int, int]]:
     """Return `(start, end)` spans for right-hand string literal equality comparisons."""
     spans: list[tuple[int, int]] = []
@@ -862,7 +962,13 @@ def _iter_rhs_str_eq_spans(prod: str) -> list[tuple[int, int]]:
         after = pos
         while after < n and prod[after].isspace():
             after += 1
-        if after < n and (prod[after] in (".", "[", "(") or prod.startswith("::", after)):
+        is_member_access = prod[after] == "." and not prod.startswith("..", after) if after < n else False
+        if after < n and (
+            is_member_access
+            or prod[after] in ("[", "(")
+            or prod.startswith("::", after)
+            or _is_non_ref_as_cast(prod, after)
+        ):
             continue
         spans.append((m.start(), pos))
     return spans
@@ -998,19 +1104,7 @@ def _strip_leading_attrs_backward(
 
 
 def _has_item_header_before_brace(bracket_free: str) -> bool:
-    for seg in bracket_free.split("{")[:-1]:
-        hdr = _skip_rust_item_header(seg, 0)
-        if hdr is None:
-            continue
-        kw, after_kw = hdr
-        if kw == "fn":
-            p = after_kw
-            while p < len(seg) and seg[p].isspace():
-                p += 1
-            if _match_rust_ident(seg, p) is None:
-                continue
-        return True
-    return False
+    return any(_skip_rust_item_header(seg, 0) is not None for seg in bracket_free.split("{")[:-1])
 
 
 def _inspect_safety_comment(
