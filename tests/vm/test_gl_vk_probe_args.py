@@ -16,7 +16,8 @@ def must(cond, msg):
 def main():
     with tempfile.TemporaryDirectory() as d:
         exe = os.path.join(d, "probe")
-        cc = shlex.split(os.environ.get("CC", "cc")) or ["cc"]
+        raw_cc = os.environ.get("CC", "cc")
+        cc = [raw_cc] if (os.path.isfile(raw_cc) and os.access(raw_cc, os.X_OK)) else (shlex.split(raw_cc) or ["cc"])
         subprocess.run([*cc, "-O0", "-Wall", "-Wextra", "-Werror", "-o", exe,
                         os.path.join(ROOT, "tools/ioctl_capture/desktop_gl_vk_probe.c"), "-ldl"], check=True)
 

@@ -13,7 +13,8 @@ NO = "/nonexistent"
 def main():
     with tempfile.TemporaryDirectory() as d:
         exe = os.path.join(d, "smoke")
-        cc = shlex.split(os.environ.get("CC", "cc")) or ["cc"]
+        raw_cc = os.environ.get("CC", "cc")
+        cc = [raw_cc] if (os.path.isfile(raw_cc) and os.access(raw_cc, os.X_OK)) else (shlex.split(raw_cc) or ["cc"])
         subprocess.run([*cc, "-O0", "-Wall", "-Wextra", "-Werror", "-DSMOKE_PARSE_ONLY", "-o", exe,
                         os.path.join(ROOT, "tools/desktop_drm_smoke.c")], check=True)
 

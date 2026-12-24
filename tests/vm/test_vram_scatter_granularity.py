@@ -18,7 +18,8 @@ class ScatterGranularityTests(unittest.TestCase):
         cls.library_dir = directory.name
         lib = Path(directory.name) / "libcuda.so.1"
         source = Path(__file__).with_name("scatter_runtime.c")
-        cc = shlex.split(os.environ.get("CC", "cc")) or ["cc"]
+        raw_cc = os.environ.get("CC", "cc")
+        cc = [raw_cc] if (os.path.isfile(raw_cc) and os.access(raw_cc, os.X_OK)) else (shlex.split(raw_cc) or ["cc"])
         subprocess.run([*cc, "-O2", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
                         str(source), "-o", str(lib)], check=True)
         (lib.parent / "libcublas.so.12").symlink_to(lib.name)

@@ -24,7 +24,8 @@ class VulkanSelectionTests(unittest.TestCase):
             node.symlink_to(target)
         mock = Path(__file__).with_name("vulkan_selection_mock.c")
         wraps = ["open", "fstat", "stat", "ioctl", "close", "dlopen", "dlsym"]
-        cc = shlex.split(os.environ.get("CC", "cc")) or ["cc"]
+        raw_cc = os.environ.get("CC", "cc")
+        cc = [raw_cc] if (os.path.isfile(raw_cc) and os.access(raw_cc, os.X_OK)) else (shlex.split(raw_cc) or ["cc"])
         subprocess.run(
             [*cc, "-O2", "-Wall", "-Wextra", "-Werror", str(mock),
              *(f"-Wl,--wrap={name}" for name in wraps), "-ldl", "-o", str(cls.probe)],

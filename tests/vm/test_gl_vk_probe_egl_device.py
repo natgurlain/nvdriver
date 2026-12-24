@@ -81,7 +81,8 @@ def main():
         for name, src in (("egl.c", EGL), ("gles.c", GLES), ("gbm.c", GBM)):
             with open(os.path.join(d, name), "w") as f:
                 f.write(src)
-        cc = shlex.split(os.environ.get("CC", "cc")) or ["cc"]
+        raw_cc = os.environ.get("CC", "cc")
+        cc = [raw_cc] if (os.path.isfile(raw_cc) and os.access(raw_cc, os.X_OK)) else (shlex.split(raw_cc) or ["cc"])
         subprocess.run([*cc, "-shared", "-fPIC", "-o", os.path.join(d, "libEGL.so.1"), os.path.join(d, "egl.c")], check=True)
         subprocess.run([*cc, "-shared", "-fPIC", "-o", os.path.join(d, "libGLESv2.so.2"), os.path.join(d, "gles.c"),
                         os.path.join(d, "libEGL.so.1"), "-Xlinker", "-rpath", "-Xlinker", d], check=True)
