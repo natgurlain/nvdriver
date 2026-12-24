@@ -45,7 +45,7 @@ BANNED_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("ends_with", re.compile(r"\bends_with\b"), "use le::idx::eq on suffix slice"),
     (
         "str_eq",
-        re.compile(r'(?:==|!=)\s*(?:\(\s*)*(?:[bc]?r#*"|[bc]?")|(?:"#*)\s*(?:==|!=)'),
+        re.compile(r'(?:"#*)\s*(?:==|!=)'),
         "use le::idx::eq instead of string/slice equality",
     ),
     (
@@ -440,8 +440,86 @@ def _find_matching_delim(masked: str, start: int, open_ch: str, close_ch: str) -
     return n
 
 
-def _find_annotated_item_end(masked: str, start: int) -> int:
+def _is_in_generic_param_list(masked: str, attr_start: int) -> bool:
+    """Return True if `attr_start` appears directly inside a generic parameter list `<...>`."""
+    paren = 0
+    brack = 0
+    brace = 0
+    angle = 0
+    j = attr_start - 1
+    while j >= 0:
+        c = masked[j]
+        if c == ")":
+            paren += 1
+        elif c == "(":
+            if paren == 0:
+                return False
+            paren -= 1
+        elif c == "]":
+            brack += 1
+        elif c == "[":
+            if brack == 0:
+                return False
+            brack -= 1
+        elif c == "}":
+            brace += 1
+        elif c == "{":
+            if brace == 0:
+                return False
+            brace -= 1
+        elif paren == 0 and brack == 0 and brace == 0:
+            if c == ";":
+                return False
+            if c == ">" and j > 0 and masked[j - 1] in ("-", "="):
+                j -= 2
+                continue
+            if c == ">":
+                angle += 1
+            elif c == "<":
+                if angle > 0:
+                    angle -= 1
+                else:
+                    p = j - 1
+                    while p >= 0 and masked[p].isspace():
+                        p -= 1
+                    if p >= 1 and masked[p - 1 : p + 1] == "::":
+                        return True
+                    if p < 0:
+                        return False
+                    ident = _scan_rust_ident_backward(masked, p + 1)
+                    if ident is None:
+                        return False
+                    word_start, full_start, is_raw = ident
+                    word = masked[word_start : p + 1]
+                    if not is_raw and word in ("impl", "for"):
+                        return True
+                    q = full_start - 1
+                    while q >= 0 and masked[q].isspace():
+                        q -= 1
+                    if q < 0:
+                        return False
+                    prev_ident = _scan_rust_ident_backward(masked, q + 1)
+                    if prev_ident is None:
+                        return False
+                    prev_word_start, _, prev_is_raw = prev_ident
+                    prev_word = masked[prev_word_start : q + 1]
+                    return (not prev_is_raw) and prev_word in (
+                        "fn",
+                        "struct",
+                        "enum",
+                        "trait",
+                        "union",
+                        "type",
+                    )
+        j -= 1
+    return False
+
+
+def _find_annotated_item_end(
+    masked: str, start: int, *, attr_start: int | None = None
+) -> int:
     """Return the end offset of the item/field/statement starting at `start`."""
+    in_generic_param = attr_start is not None and _is_in_generic_param_list(masked, attr_start)
     n = len(masked)
     j = start
     while j < n:
@@ -490,6 +568,9 @@ def _find_annotated_item_end(masked: str, start: int) -> int:
                 prev_starts_expr = False
                 prev_was_colon2 = False
         elif paren == 0 and brack == 0:
+            if c in ")]":
+                item_end = k
+                break
             if is_control_flow and c.isspace():
                 k += 1
                 continue
@@ -513,12 +594,12 @@ def _find_annotated_item_end(masked: str, start: int) -> int:
                 prev_was_colon2 = False
                 k += 2
                 continue
-            if c == ">" and nxt == "=" and angle == 0:
+            if c == ">" and nxt == "=" and angle == 0 and not in_generic_param:
                 prev_starts_expr = True
                 prev_was_colon2 = False
                 k += 2
                 continue
-            if c == ">" and nxt == ">" and angle == 0:
+            if c == ">" and nxt == ">" and angle == 0 and not in_generic_param:
                 prev_starts_expr = True
                 prev_was_colon2 = False
                 k += 2
@@ -537,8 +618,11 @@ def _find_annotated_item_end(masked: str, start: int) -> int:
                 if is_control_flow:
                     prev_starts_expr = False
                     prev_was_colon2 = False
-                    k += 1
-                    continue
+                k += 1
+                continue
+            elif c == ">" and in_generic_param:
+                item_end = k
+                break
             if is_control_flow:
                 if (c, nxt) in {("=", "="), ("!", "="), ("&", "&"), ("|", "|")}:
                     prev_starts_expr = True
@@ -590,7 +674,7 @@ def _find_annotated_item_end(masked: str, start: int) -> int:
                     prev_was_colon2 = False
                     k = brace_end + 1 if brace_end < n else n
                     continue
-                if angle > 0 and not is_control_flow:
+                if (angle > 0 or in_generic_param) and not is_control_flow:
                     k = brace_end + 1 if brace_end < n else n
                     continue
                 item_end = brace_end + 1 if brace_end < n else n
@@ -665,7 +749,7 @@ def mask_cfg_test_items(masked: str) -> str:
                             continue
                         blank(i, n)
                         break
-                    item_end = _find_annotated_item_end(masked, end_attr + 1)
+                    item_end = _find_annotated_item_end(masked, end_attr + 1, attr_start=i)
                     blank(i, item_end)
                     i = item_end
                     continue
@@ -714,6 +798,14 @@ def _comment_has_safety(body: str, kind: str) -> bool:
     return False
 
 
+def _is_comment_only_span(
+    src: str, masked_lines: list[str], start_offset: int, end_ln: int
+) -> bool:
+    """Return True if every line covered by `[start_offset, end_ln]` has no code."""
+    start_ln = _line_of(src, start_offset)
+    return all(not masked_lines[cln - 1].strip() for cln in range(start_ln, end_ln + 1))
+
+
 def _has_allow_comment(
     src: str,
     masked_lines: list[str],
@@ -726,8 +818,9 @@ def _has_allow_comment(
     prev_ln = lineno - 1
     if prev_ln >= 1 and not masked_lines[prev_ln - 1].strip():
         for s, e, kind in comments_by_end.get(prev_ln, ()):
-            start_ln = _line_of(src, s)
-            if not masked_lines[start_ln - 1].strip() and _comment_has_allow(src[s:e], kind):
+            if _is_comment_only_span(src, masked_lines, s, prev_ln) and _comment_has_allow(
+                src[s:e], kind
+            ):
                 return True
     return False
 
@@ -735,7 +828,44 @@ def _has_allow_comment(
 _PAREN_EQ_KEYWORDS = frozenset({"if", "while", "match", "return", "break", "else", "let", "in", "for"})
 _STR_LITERAL_ONLY_RE = re.compile(r'^(?:[bc]?r#*"[ \n]*"#*|[bc]?"[ \n]*")$')
 _PAREN_CLOSE_EQ_RE = re.compile(r"\)\s*(?:==|!=)")
+_RHS_STR_EQ_START_RE = re.compile(
+    r'(?:==|!=)\s*(?:\(\s*)*(?:(?P<raw>[bc]?r(?P<hashes>#*)")|(?P<plain>[bc]?"))'
+)
 _UNSAFE_KW_RE = re.compile(r"(?<!r#)\bunsafe\b")
+
+
+def _iter_rhs_str_eq_spans(prod: str) -> list[tuple[int, int]]:
+    """Return `(start, end)` spans for right-hand string literal equality comparisons."""
+    spans: list[tuple[int, int]] = []
+    n = len(prod)
+    for m in _RHS_STR_EQ_START_RE.finditer(prod):
+        open_parens = prod[m.start() : m.end()].count("(")
+        hashes = m.group("hashes")
+        closing = '"' + ("#" * len(hashes)) if hashes is not None else '"'
+        pos = m.end()
+        while pos < n and prod[pos] in (" ", "\n"):
+            pos += 1
+        if not prod.startswith(closing, pos):
+            continue
+        pos += len(closing)
+        rem_parens = open_parens
+        while rem_parens > 0:
+            p = pos
+            while p < n and prod[p].isspace():
+                p += 1
+            if p >= n or prod[p] != ")":
+                break
+            pos = p + 1
+            rem_parens -= 1
+        if rem_parens > 0:
+            continue
+        after = pos
+        while after < n and prod[after].isspace():
+            after += 1
+        if after < n and (prod[after] in (".", "[", "(") or prod.startswith("::", after)):
+            continue
+        spans.append((m.start(), pos))
+    return spans
 
 
 def _iter_guarded_str_match_spans(prod: str) -> list[tuple[int, int]]:
@@ -948,9 +1078,15 @@ def _inspect_safety_comment(
             if code_text:
                 break
             header_start_line = ln
+            has_mixed_code_span = False
             for s, e, kind in comments_by_end.get(ln, ()):
+                if not _is_comment_only_span(src, masked_lines, s, ln):
+                    has_mixed_code_span = True
+                    continue
                 if _comment_has_safety(src[s:e], kind):
                     return True, header_start_line
+            if has_mixed_code_span:
+                break
             ln -= 1
             continue
         if raw_text.startswith("#[") and raw_text.endswith("]") and attr_depth == 0:
@@ -1025,6 +1161,7 @@ def _scan_source_spans(
             spans = [(m.start(), m.end()) for m in pattern.finditer(prod)]
             if check_name == "str_eq":
                 spans.extend(_iter_paren_str_eq_spans(prod))
+                spans.extend(_iter_rhs_str_eq_spans(prod))
             elif check_name == "str_match":
                 spans.extend(_iter_guarded_str_match_spans(prod))
             for span_start, span_end in spans:

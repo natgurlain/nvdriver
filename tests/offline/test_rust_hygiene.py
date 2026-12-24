@@ -30,6 +30,18 @@ SPEC.loader.exec_module(hygiene)
 
 
 class RustHygieneTests(unittest.TestCase):
+    @staticmethod
+    def _init_base_repo(path: Path) -> None:
+        path.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=path, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=path, check=True)
+        src_dir = path / "src/nvidia/src"
+        src_dir.mkdir(parents=True)
+        (src_dir / "lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=path, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=path, check=True)
+
     def setUp(self):
         isolate_git_env(self)  # a hook-exported GIT_DIR must not redirect fixture repos
 
@@ -1940,24 +1952,12 @@ class RustHygieneTests(unittest.TestCase):
         self.assertEqual([(f.line, f.check) for f in findings], [(3, "fill")])
 
     def test_git_repo_env_isolation_and_same_repo_index_preservation(self):
-        def init_repo(path: Path) -> None:
-            subprocess.run(["git", "init", "-q"], cwd=path, check=True)
-            subprocess.run(["git", "config", "user.name", "Test"], cwd=path, check=True)
-            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=path, check=True)
-            src_dir = path / "src/nvidia/src"
-            src_dir.mkdir(parents=True)
-            (src_dir / "lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
-            subprocess.run(["git", "add", "."], cwd=path, check=True)
-            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=path, check=True)
-
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             other_repo = root / "other"
             target_repo = root / "target"
-            other_repo.mkdir()
-            target_repo.mkdir()
-            init_repo(other_repo)
-            init_repo(target_repo)
+            self._init_base_repo(other_repo)
+            self._init_base_repo(target_repo)
 
             src_dir = target_repo / "src/nvidia/src"
             (src_dir / "a.rs").write_text(
@@ -2032,8 +2032,7 @@ class RustHygieneTests(unittest.TestCase):
                 # External index from a nested repo inside target_repo (no GIT_DIR)
                 # must also be dropped.
                 nested_repo = target_repo / "nested"
-                nested_repo.mkdir()
-                init_repo(nested_repo)
+                self._init_base_repo(nested_repo)
                 nested_index = root / "nested-index"
                 nested_env = dict(os.environ, GIT_INDEX_FILE=str(nested_index))
                 subprocess.run(["git", "read-tree", "HEAD"], cwd=nested_repo, env=nested_env, check=True)
@@ -2068,17 +2067,6 @@ class RustHygieneTests(unittest.TestCase):
                 os.chdir(prev_cwd)
 
     def test_git_worktree_index_isolation_and_newline_repo_path(self):
-        def init_repo(path: Path) -> None:
-            path.mkdir(parents=True, exist_ok=True)
-            subprocess.run(["git", "init", "-q"], cwd=path, check=True)
-            subprocess.run(["git", "config", "user.name", "Test"], cwd=path, check=True)
-            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=path, check=True)
-            src_dir = path / "src/nvidia/src"
-            src_dir.mkdir(parents=True)
-            (src_dir / "lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
-            subprocess.run(["git", "add", "."], cwd=path, check=True)
-            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=path, check=True)
-
         def run_staged(repo_root: Path, env_overrides: dict[str, str]) -> tuple[int, list[tuple[str, int, str]]]:
             buf = io.StringIO()
             with mock.patch.dict(os.environ, env_overrides):
@@ -2096,7 +2084,7 @@ class RustHygieneTests(unittest.TestCase):
             root = Path(td)
             main_repo = root / "main"
             wt = root / "wt"
-            init_repo(main_repo)
+            self._init_base_repo(main_repo)
             subprocess.run(
                 ["git", "worktree", "add", "-q", "-b", "wt-branch", str(wt), "HEAD"],
                 cwd=main_repo,
@@ -2185,7 +2173,7 @@ class RustHygieneTests(unittest.TestCase):
                 # 2. Repository path containing a newline preserves valid alternate indexes.
                 if os.name == "posix":
                     nl_repo = root / "line\nbreak"
-                    init_repo(nl_repo)
+                    self._init_base_repo(nl_repo)
                     nl_alt_index = nl_repo / ".git/alt-index"
                     nl_ext_index = root / "nl-ext-index"
                     (nl_repo / "src/nvidia/src/nl_bad.rs").write_text(
@@ -2215,7 +2203,7 @@ class RustHygieneTests(unittest.TestCase):
                     # 2b. POSIX repo directory ending in literal CR preserves matching
                     # GIT_WORK_TREE and same-repo alternate GIT_INDEX_FILE.
                     cr_repo = root / "repo\r"
-                    init_repo(cr_repo)
+                    self._init_base_repo(cr_repo)
                     cr_alt_index = root / "cr-alt-index"
                     (cr_repo / "src/nvidia/src/cr_bad.rs").write_text(
                         "pub fn cr_bad(p: *const u32) -> u32 {\n"
@@ -2523,6 +2511,108 @@ class RustHygieneTests(unittest.TestCase):
         self.assertEqual(change.old_path, "src/nvidia/src/big.rs")
         self.assertEqual(change.added_lines, {4001})
         self.assertLess(elapsed, 3.0)
+
+    def test_cfg_test_generic_param_and_delimiter_boundaries(self):
+        safety_cases = [
+            ("fn f<#[cfg(test)] T>(p: *const u8) -> u8 { unsafe { *p } }\n", [(1, "missing_safety_comment")]),
+            (
+                "fn f<#[cfg(test)] T: Trait<U>>(p: *const u8) -> u8 { unsafe { *p } }\n",
+                [(1, "missing_safety_comment")],
+            ),
+            (
+                "fn f<#[cfg(test)] const N: usize = { 1 + 1 }>(p: *const u8) -> u8 { unsafe { *p } }\n",
+                [(1, "missing_safety_comment")],
+            ),
+            (
+                "impl<#[cfg(test)] T> S<T> { fn g(p: *const u8) -> u8 { unsafe { *p } } }\n",
+                [(1, "missing_safety_comment")],
+            ),
+            (
+                "fn f(#[cfg(test)] x: u8, p: *const u8) -> u8 { unsafe { *p } }\n",
+                [(1, "missing_safety_comment")],
+            ),
+            ("fn f(#[cfg(test)] x: u8) { unsafe { *p } }\n", [(1, "missing_safety_comment")]),
+            (
+                "fn f(p: *const u8) { match [#[cfg(test)] 1] { _ => unsafe { *p } } }\n",
+                [(1, "missing_safety_comment")],
+            ),
+        ]
+        for idx, (src, expected) in enumerate(safety_cases):
+            with self.subTest(safety_case=idx):
+                findings = hygiene.scan_source("src/nvidia/src/a.rs", src, rule="safety")
+                self.assertEqual([(f.line, f.check) for f in findings], expected)
+
+        neg_src = (
+            "fn f(a: &mut [u8], x: u32, y: u32) {\n"
+            "    #[cfg(test)] let _ok = x > y && { a.fill(0); true };\n"
+            "}\n"
+        )
+        self.assertEqual(hygiene.scan_source("src/nvidia/src/a.rs", neg_src, rule="banned"), [])
+
+    def test_rhs_str_eq_ignores_method_calls_and_indexing(self):
+        neg_src = (
+            "pub fn f(n: usize, b: u8, x: u32) {\n"
+            '    let _ = n == "abc".len();\n'
+            '    let _ = n == ("abc").len();\n'
+            '    let _ = n == ("abc".len());\n'
+            '    let _ = b == b"abc"[0];\n'
+            '    let _ = b == (b"abc")[0];\n'
+            '    let _ = n == r#"abc"#.len();\n'
+            '    let _ = n == "abc"\n'
+            "        .len();\n"
+            '    let _ = x == ("abc", 1).1;\n'
+            "}\n"
+        )
+        self.assertEqual(hygiene.scan_source("src/nvidia/src/a.rs", neg_src, rule="banned"), [])
+
+        pos_src = (
+            "pub fn f(s: &str) {\n"
+            '    let _ = (s == "abc").then_some(1);\n'
+            '    let _ = (s == ("abc")).then_some(1);\n'
+            '    let _ = s == "abc";\n'
+            '    let _ = s != ("abc");\n'
+            "}\n"
+        )
+        findings = hygiene.scan_source("src/nvidia/src/a.rs", pos_src, rule="banned")
+        self.assertEqual(
+            [(f.line, f.check) for f in findings],
+            [(2, "str_eq"), (3, "str_eq"), (4, "str_eq"), (5, "str_eq")],
+        )
+
+    def test_multiline_block_safety_preceded_by_code_rejected(self):
+        bad_cases = [
+            (
+                "pub fn f(p: *const u8) -> u8 {\n"
+                "    let x = 1; /* SAFETY: unrelated\n"
+                "     */\n"
+                "    unsafe { *p }\n"
+                "}\n",
+                [(4, "missing_safety_comment")],
+            ),
+            (
+                "pub fn f(p: *const u8) -> u8 {\n"
+                "    // SAFETY: stale\n"
+                "    let x = 1; /* note\n"
+                "     */\n"
+                "    unsafe { *p }\n"
+                "}\n",
+                [(5, "missing_safety_comment")],
+            ),
+        ]
+        for idx, (src, expected) in enumerate(bad_cases):
+            with self.subTest(bad_case=idx):
+                findings = hygiene.scan_source("src/nvidia/src/a.rs", src, rule="safety")
+                self.assertEqual([(f.line, f.check) for f in findings], expected)
+
+        ok_src = (
+            "pub fn f(p: *const u8) -> u8 {\n"
+            "    /* SAFETY:\n"
+            "     * valid pointer\n"
+            "     */\n"
+            "    unsafe { *p }\n"
+            "}\n"
+        )
+        self.assertEqual(hygiene.scan_source("src/nvidia/src/a.rs", ok_src, rule="safety"), [])
 
 
 if __name__ == "__main__":
