@@ -438,6 +438,10 @@ if command -v dkms >/dev/null 2>&1; then
         else
             for rver in $retained_candidates; do
                 if [ "$rver" = "%{version}" ] || [ "$rver" = "$new_ver" ]; then
+                    # Without its source tree, the backup is the only copy left.
+                    if [ ! -d "%{_usrsrc}/nvdriver-${rver}" ]; then
+                        continue
+                    fi
                     if [ -d "${retained_src}/${rver}" ] && ! rm -rf "${retained_src}/${rver}"; then
                         echo "nvdriver-dkms: warning: could not delete stale backup ${retained_src}/${rver}." >&2
                     fi

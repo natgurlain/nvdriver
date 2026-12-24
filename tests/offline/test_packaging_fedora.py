@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -515,27 +516,28 @@ class FedoraPackagingTests(unittest.TestCase):
                         self.assertFalse(list(state_dir.glob("rollback.*")))
 
             # A drop-in overrides framework.conf for both the backup and rollback checks.
+            quoted_dir = shlex.quote(str(state_dir))
             for assignment, rebuild in (
                 (f'dkms_tree="{state_dir}/cache" # override', True),
                 (f'dkms_tree="{state_dir}/dir:~/../cache"', True),
                 (f"dkms_tree='{state_dir}/dir:~/../cache'", True),
-                (f'dkms_tree={state_dir}/dir:\\~/../cache', True),
-                (f'dkms_tree={state_dir}/dir:~/../cache', False),
-                (f'export dkms_tree={state_dir}/dir#x/../cache # override', True),
+                (f'dkms_tree={quoted_dir}/dir:\\~/../cache', True),
+                (f'dkms_tree={quoted_dir}/dir:~/../cache', False),
+                (f'export dkms_tree={quoted_dir}/dir#x/../cache # override', True),
                 (f'dkms_tree="{state_dir}/cache"\nmok_signing_key="$dkms_tree/mok.key"', True),
-                (f'dkms_tree={state_dir}/cache\nmok_signing_key=$(printf /etc/dkms/mok.key)', True),
-                (f'mok_signing_key="$(printf /etc/dkms/mok.key)"\ndkms_tree={state_dir}/cache', True),
-                (f'mok_signing_key="first\ndkms_tree=/unused\nlast"\ndkms_tree={state_dir}/cache', True),
-                (f'dkms_tree={state_dir}/cache\nother=some\\\nthing', True),
-                (f'dkms_tree={state_dir}/cache\nother=$(printf "%s" "$(touch {state_dir}/executed)")', True),
-                (f'dkms_tree={state_dir}/cache\nother="unfinished', False),
-                (f'dkms_tree={state_dir}/cache\nother=$(printf unfinished', False),
+                (f'dkms_tree={quoted_dir}/cache\nmok_signing_key=$(printf /etc/dkms/mok.key)', True),
+                (f'mok_signing_key="$(printf /etc/dkms/mok.key)"\ndkms_tree={quoted_dir}/cache', True),
+                (f'mok_signing_key="first\ndkms_tree=/unused\nlast"\ndkms_tree={quoted_dir}/cache', True),
+                (f'dkms_tree={quoted_dir}/cache\nother=some\\\nthing', True),
+                (f'dkms_tree={quoted_dir}/cache\nother=$(printf "%s" "$(touch {quoted_dir}/executed)")', True),
+                (f'dkms_tree={quoted_dir}/cache\nother="unfinished', False),
+                (f'dkms_tree={quoted_dir}/cache\nother=$(printf unfinished', False),
                 ('mok_signing_key="${dkms_tree}/key;old"', True),
                 ('mok_signing_key="${dkms_tree}/key" # don\'t parse this', True),
                 ('mok_signing_key="${dkms_tree}/key" # dkms_tree=/unused', True),
                 ('mok_signing_key="/var/lib/dkms_tree=key"', True),
                 ("other='1; dkms_tree[0]=/unused'", True),
-                (f'dkms_tree={state_dir}/cache#missing', False),
+                (f'dkms_tree={quoted_dir}/cache#missing', False),
                 ('dkms_tree="$(false)"', False),
                 ('other=1 dkms_tree=/unused', False),
                 ('other=1;dkms_tree=/unused', False),
@@ -555,7 +557,7 @@ class FedoraPackagingTests(unittest.TestCase):
                     dropins = state_dir / "etc/framework.conf.d"
                     dropins.mkdir(parents=True)
                     (dropins.parent / "framework.conf").write_text('dkms_tree="/unused"\n')
-                    (dropins / "10-first.conf").write_text(f"dkms_tree={state_dir}/cache\n")
+                    (dropins / "10-first.conf").write_text(f"dkms_tree={quoted_dir}/cache\n")
                     (dropins / "90-last.conf").write_text(assignment + "\n")
                     (state_dir / f"reg-{version}").touch()
                     (state_dir / f"inst-{version}").touch()
@@ -901,6 +903,7 @@ class FedoraPackagingTests(unittest.TestCase):
             (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
             (state_dir / "reg-9.9.9").write_text("", encoding="utf-8")
             old_src.mkdir()
+            (usrsrc_dir / "nvdriver-9.9.9").mkdir()
             (state_dir / ".retained-src" / version).mkdir(parents=True)
             (state_dir / ".retained-src" / "9.9.9").mkdir()
             (state_dir / ".retained-src" / f".tmp.{version}.12345").mkdir()
@@ -923,6 +926,18 @@ class FedoraPackagingTests(unittest.TestCase):
             self.assertTrue((state_dir / ".retained-src" / f".tmp.{version}.12345").is_dir())
             self.assertTrue((state_dir / ".retained-src" / "8.8.8").is_symlink())
             self.assertFalse((state_dir / ".rpm_retained_versions").exists())
+
+            # A same-version backup stays while its source tree is missing: it is the only copy.
+            reset_state()
+            (state_dir / "reg-9.9.9").write_text("", encoding="utf-8")
+            (state_dir / ".retained-src" / "9.9.9").mkdir(parents=True)
+            erase_no_src = subprocess.run(
+                ["sh", "-c", render("preun", "9.9.9"), "_", "0"],
+                env=dict(base_env, FAKE_DKMS_REMOVE_FAIL="1"),
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(erase_no_src.returncode, 0)
+            self.assertTrue((state_dir / ".retained-src" / "9.9.9").is_dir())
 
             # Fallback discovery retry when only .retained-src/<ver> exists and dkms remove fails.
             reset_state()
@@ -1179,11 +1194,16 @@ class FedoraPackagingTests(unittest.TestCase):
             (bin_dir / "rpm").write_text('#!/bin/sh\necho "${VERSIONS:-0.4.0}"\n', encoding="utf-8")
             (bin_dir / "rpm").chmod(0o755)
             (bin_dir / "sudo").write_text(
-                f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log_path}"\n', encoding="utf-8"
+                f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log_path}"\n'
+                f'[ "$1" != tar ] || exec "$@"\n'
+                f'[ "$1 $2" = "dkms ${{FAIL_DKMS:-}}" ] || exit 0\n'
+                f'rm -rf "{mods_dir}/6.12.1-ok/extra"\nexit 1\n',
+                encoding="utf-8",
             )
             (bin_dir / "sudo").chmod(0o755)
-            env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', os.defpath)}")
-            repair = repair.replace("/lib/modules", str(mods_dir))
+            env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', os.defpath)}", SAVE_DIR=td)
+            repair = repair.replace("/lib/modules", str(mods_dir)).replace(
+                "/var/tmp/nvdriver-modules.XXXXXX", '"$SAVE_DIR/nvdriver-modules.XXXXXX"')
             (mods_dir / "6.12.0-stale").mkdir()
             (mods_dir / "6.12.1-ok" / "build").mkdir(parents=True)
             (mods_dir / "6.12.1-ok" / "vmlinuz").touch()
@@ -1209,6 +1229,18 @@ class FedoraPackagingTests(unittest.TestCase):
             self.assertNotIn("6.12.2-missing", calls)
             self.assertNotIn("6.12.0-stale", calls)
             self.assertNotIn("6.12.3-other", calls)
+            # A failed rebuild must bring back the modules that were installed before.
+            module = mods_dir / "6.12.1-ok" / "extra" / "nvidia_rs.ko.xz"
+            for step in ("build", "install"):
+                module.parent.mkdir(exist_ok=True)
+                module.write_text("previous", encoding="utf-8")
+                env["FAIL_DKMS"] = step
+                result = run("6.12.1-ok")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(module.read_text(encoding="utf-8"), "previous")
+                self.assertIn("put the previous modules back", result.stderr)
+            del env["FAIL_DKMS"]
+            self.assertEqual(len(list(Path(td).glob("nvdriver-modules.*"))), 2)
             (mods_dir / "6.12.1-ok").rename(mods_dir / "6.12.0-local@host")
             result = run("6.12.0-local@host")
             self.assertEqual(result.returncode, 0, result.stderr)
