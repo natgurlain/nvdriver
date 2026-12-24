@@ -505,15 +505,22 @@ class FedoraPackagingTests(unittest.TestCase):
                         self.assertFalse(list(state_dir.glob("rollback.*")))
 
             # A drop-in overrides framework.conf for both the backup and rollback checks.
-            for dynamic in (False, True):
-                with self.subTest(dynamic_tree=dynamic):
+            for assignment, rebuild in (
+                (f'dkms_tree="{state_dir}/cache" # override', True),
+                (f'export dkms_tree={state_dir}/dir#x/../cache # override', True),
+                (f'dkms_tree="{state_dir}/cache"\nmok_signing_key="$dkms_tree/mok.key"', True),
+                (f'dkms_tree={state_dir}/cache#missing', False),
+                ('dkms_tree="$(false)"', False),
+                ('other=1 dkms_tree=/unused', False),
+            ):
+                with self.subTest(assignment=assignment):
                     reset_state()
+                    (state_dir / "dir#x").mkdir()
                     dropins = state_dir / "etc/framework.conf.d"
                     dropins.mkdir(parents=True)
                     (dropins.parent / "framework.conf").write_text('dkms_tree="/unused"\n')
-                    (dropins / "10-first.conf").write_text("dkms_tree=/also-unused\n")
-                    tree = "$(false)" if dynamic else str(state_dir / "cache")
-                    (dropins / "90-last.conf").write_text(f'dkms_tree="{tree}" # override\n')
+                    (dropins / "10-first.conf").write_text(f"dkms_tree={state_dir}/cache\n")
+                    (dropins / "90-last.conf").write_text(assignment + "\n")
                     (state_dir / f"reg-{version}").touch()
                     (state_dir / f"inst-{version}").touch()
                     script = render("post", version).replace(str(state_dir / "cache"), "/unused-default")
@@ -521,8 +528,8 @@ class FedoraPackagingTests(unittest.TestCase):
                         ["sh", "-c", script, "_", "2"], env=dict(base_env, FAKE_DKMS_INSTALL_FAIL="1"),
                         capture_output=True, text=True, check=True,
                     )
-                    self.assertEqual((state_dir / "restored").exists(), not dynamic, res.stderr)
-                    self.assertEqual("build --force" in log_path.read_text(), not dynamic)
+                    self.assertEqual((state_dir / "restored").exists(), rebuild, res.stderr)
+                    self.assertEqual("build --force" in log_path.read_text(), rebuild)
                     self.assertFalse(list(state_dir.glob("rollback.*")), res.stderr)
 
             # 4) Same-version release upgrade with build failure, install failure, or missing headers

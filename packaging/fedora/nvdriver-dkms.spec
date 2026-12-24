@@ -149,17 +149,23 @@ for path in [config / "framework.conf", *sorted((config / "framework.conf.d").gl
     for line in lines:
         if not line:
             continue
-        if not re.match(r"(?:export\s+)?\w+=", line) or line.endswith("\\"):
+        assignment = re.match(r"(?:export\s+)?(\w+)=", line)
+        if not assignment or line.endswith("\\"):
             sys.exit("Cannot determine DKMS cache directory: " + str(path))
         if "dkms_tree" not in line:
             continue
-        fields = shlex.split(line, comments=True)
-        if fields[:1] == ["export"]:
-            fields = fields[1:]
-        if len(fields) != 1 or not fields[0].startswith("dkms_tree="):
+        # A shell comment starts between words, never inside a path like /var/lib/dkms#x.
+        lexer = shlex.shlex(line[assignment.start(1):], posix=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        field = lexer.get_token()
+        rest = lexer.instream.read().lstrip()
+        if (rest and not rest.startswith("#")) or any(c in field for c in ";|&<>"):
             sys.exit("Cannot determine DKMS cache directory: " + str(path))
-        cache = fields[0].split("=", 1)[1]
-        if not cache.startswith("/") or any(c in cache for c in "$`;|&<>"):
+        if assignment[1] != "dkms_tree":
+            continue
+        cache = field.split("=", 1)[1]
+        if not cache.startswith("/") or any(c in cache for c in "$`"):
             sys.exit("Expected a literal absolute dkms_tree in " + str(path))
 tree = Path(cache) / "nvdriver" / version
 relative = Path(kernel) / os.uname().machine / "module"
