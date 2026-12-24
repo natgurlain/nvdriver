@@ -134,7 +134,8 @@ class FedoraPackagingTests(unittest.TestCase):
 
         changelog_sec = _extract_spec_section(spec_text, "changelog")
         first_entry = changelog_sec.splitlines()[0]
-        self.assertRegex(first_entry, rf"- {re.escape(expected_version)}-1$")
+        release = fields["Release"].removesuffix("%{?dist}")
+        self.assertTrue(first_entry.endswith(f"- {expected_version}-{release}"))
 
         files_sec = _extract_spec_section(spec_text, "files")
         self.assertIn("%{_usrsrc}/nvdriver-%{version}", files_sec)
@@ -393,6 +394,14 @@ class FedoraPackagingTests(unittest.TestCase):
                 encoding="utf-8",
             )
             fake_dkms.chmod(0o755)
+            fake_rpm = bin_dir / "rpm"
+            fake_rpm.write_text(
+                '#!/bin/sh\n[ "$*" = \'-q --qf %{VERSION}\\n nvdriver-dkms\' ] || exit 1\n'
+                '[ "${FAIL_RPM_QUERY:-0}" = 0 ] || exit 1\n'
+                f'printf "%s\\n" "{version}" "9.9.9"\n',
+                encoding="utf-8",
+            )
+            fake_rpm.chmod(0o755)
             base_env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', os.defpath)}")
 
             fake_headers = Path(td) / "headers-present"
@@ -412,6 +421,7 @@ class FedoraPackagingTests(unittest.TestCase):
                 return (
                     _extract_spec_section(spec_text, section)
                     .replace("%{version}", ver)
+                    .replace("%%{VERSION}", "%{VERSION}")
                     .replace("/var/lib/nvdriver-dkms", str(state_dir))
                     .replace("/etc/dkms", str(state_dir / "etc"))
                     .replace("/var/lib/dkms", str(state_dir / "cache"))
@@ -976,6 +986,22 @@ class FedoraPackagingTests(unittest.TestCase):
             (mods_root / "6.12.0-local@host" / "build").mkdir(parents=True)
             extra_status = f"nvdriver/{version}, 6.12.99-extra, x86_64: installed"
 
+            # The fallback for the running kernel must not bypass the ownership check.
+            for other, owned in ((running_kver, "6.12.99-extra"), ("6.12.99-extra", running_kver)):
+                reset_state()
+                (state_dir / ".rpm_retained_versions").write_text("0.3.0\n", encoding="utf-8")
+                status = (
+                    f"nvdriver/1.2.3, {other}, x86_64: installed\n"
+                    f"nvdriver/0.3.0, {owned}, x86_64: installed"
+                )
+                res = subprocess.run(
+                    ["sh", "-c", render("post", "9.9.9", modules_root=mods_root), "_", "2"],
+                    env=dict(base_env, FAKE_EXTRA_INSTALLED=status), capture_output=True, text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertNotIn(f"-k {other}", log_path.read_text())
+                self.assertIn(f"install --force -m nvdriver -v 9.9.9 -k {owned}", log_path.read_text())
+
             for load_fail in ("0", "1"):
                 with self.subTest(extra_kernel_rollback_failure=load_fail):
                     reset_state()
@@ -1047,6 +1073,8 @@ class FedoraPackagingTests(unittest.TestCase):
             shutil.rmtree(mods_root / "6.12.99-extra" / "build")
             for label, extra_env in (
                 ("missing_k2_headers", {"FAKE_EXTRA_INSTALLED": extra_status}),
+                ("rpm_query_fail", {"FAKE_EXTRA_INSTALLED": f"nvdriver/{version}, {running_kver}, x86_64: installed",
+                                    "FAIL_RPM_QUERY": "1"}),
                 ("status_fail", {"FAKE_DKMS_STATUS_FAIL": "1"}),
                 ("bad_nf", {"FAKE_EXTRA_INSTALLED": f"nvdriver/{version}, 6.12.99-extra, odd, x86_64: installed"}),
                 ("space_kver", {"FAKE_EXTRA_INSTALLED": f"nvdriver/{version}, 6.12.5 bad, x86_64: installed"}),
@@ -1065,6 +1093,8 @@ class FedoraPackagingTests(unittest.TestCase):
                         capture_output=True, text=True, check=False,
                     )
                     self.assertEqual(res_mk_keep.returncode, 0, res_mk_keep.stderr)
+                    if label == "rpm_query_fail":
+                        self.assertNotIn("build --force", log_path.read_text())
                     self.assertEqual(
                         (state_dir / ".rpm_upgrade_keep").read_text(encoding="utf-8").strip(),
                         "keep:9.9.9",

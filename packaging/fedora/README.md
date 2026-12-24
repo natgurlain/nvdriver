@@ -25,6 +25,9 @@ Nobara, and RHEL-family systems (`x86_64` and `aarch64`).
 For an upgrade, bump `PACKAGE_VERSION` in `dkms.conf` and `Version` in
 `nvdriver-dkms.spec` together whenever the driver sources or other DKMS build
 inputs change. Reserve `Release`-only bumps for identical build inputs.
+Reset `Release` to `1%{?dist}` for a new version. For either kind of bump,
+prepend a `%changelog` entry to the spec ending in `Version-Release`
+(for example, `0.4.1-1`, without the distribution suffix).
 DKMS uses one `/usr/src/nvdriver-<version>` directory per version. Restoring
 the previous kernel modules after a failed build cannot recover overwritten
 sources for the next kernel.
@@ -119,7 +122,15 @@ Clean up the temporary build directory afterwards:
 
   See [docs/INSTALL.md](../../docs/INSTALL.md) for details.
 
-## If an upgrade fails
+## Upgrades
+
+The RPM replaces DKMS installations of versions owned by `nvdriver-dkms`
+or retained after an earlier failed upgrade. It skips kernels running a
+separately managed version, including the current kernel. Check
+`sudo dkms status -m nvdriver` before using the manual recovery commands:
+they explicitly replace the selected kernel's modules.
+
+### If an upgrade fails
 
 Before rebuilding the same DKMS version, the RPM checks a backup against
 each kernel's module cache. It uses `/var/lib/dkms` by default and reads

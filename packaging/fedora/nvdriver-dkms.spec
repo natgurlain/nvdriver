@@ -18,6 +18,7 @@ BuildRequires:  systemd-rpm-macros
 Requires:       dkms
 Requires(post): dkms
 Requires(post): python3
+Requires(post): rpm
 Requires(preun): dkms
 Requires:       gcc
 Requires:       make
@@ -98,6 +99,12 @@ if command -v dkms >/dev/null 2>&1; then
                 status_ok=0
                 echo "nvdriver-dkms: warning: dkms status -m nvdriver failed (exit ${status_rc}); keeping outgoing version." >&2
             elif [ -n "$status_out" ]; then
+                # Both RPMs are registered during the incoming package's post-install.
+                if ! rpm_versions="$(rpm -q --qf '%%{VERSION}\n' nvdriver-dkms)" ||
+                   ! printf '%s\n' "$rpm_versions" | grep -Fxq "%{version}"; then
+                    status_ok=0
+                    echo "nvdriver-dkms: cannot identify RPM versions; keeping outgoing version." >&2
+                fi
                 if ! targets="$(printf '%s\n' "$status_out" | LC_ALL=C awk -F',' '
                     /: installed([[:space:]]|\(|$)/ {
                         if (NF >= 3 && $1 ~ /^nvdriver\// && $3 ~ /: installed([[:space:]]|\(|$)/) {
@@ -275,6 +282,12 @@ PY
             if [ "$kver" = "$running_kver" ]; then
                 [ "$running_seen" -eq 0 ] || continue
                 running_seen=1
+            fi
+            if [ -n "$previous" ] && ! printf '%s\n' "$rpm_versions" | grep -Fxq "$previous" &&
+               ! grep -Fxq "$previous" "$state_dir/.rpm_retained_versions" 2>/dev/null &&
+               ! { [ -d "$state_dir/.retained-src/$previous" ] && [ ! -L "$state_dir/.retained-src/$previous" ]; }; then
+                echo "nvdriver-dkms: skipping separately managed ${previous} on ${kver}." >&2
+                continue
             fi
             if [ -d "/lib/modules/${kver}/build" ]; then
                 backup=""
