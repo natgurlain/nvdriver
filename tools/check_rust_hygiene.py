@@ -911,8 +911,8 @@ def _scan_as_cast_chain(prod: str, idx: int) -> tuple[int, bool | None]:
             if ch.isspace():
                 p += 1
                 continue
-            if ch in "([{<":
-                close_ch = ")" if ch == "(" else ("]" if ch == "[" else ("}" if ch == "{" else ">"))
+            if ch in "([<":
+                close_ch = ")" if ch == "(" else ("]" if ch == "[" else ">")
                 end_idx = _find_matching_delim(prod, p, ch, close_ch)
                 if end_idx >= n:
                     p = n
@@ -924,7 +924,7 @@ def _scan_as_cast_chain(prod: str, idx: int) -> tuple[int, bool | None]:
                 p += 2
                 seen_atom = False
                 continue
-            if ch in ";,)]}>={=!|^+-%?.":
+            if ch in ";,)]}>{=!|^+-%?.":
                 break
             if ch == "/" and nxt != "*":
                 break
@@ -942,11 +942,12 @@ def _scan_as_cast_chain(prod: str, idx: int) -> tuple[int, bool | None]:
                 p = end_tok
                 continue
             p += 1
-        type_text = prod[type_start:p].strip()
+        rstripped = prod[type_start:p].rstrip()
+        type_text = rstripped.lstrip()
         if not type_text:
             break
         last_type = type_text
-        last_end = p
+        last_end = type_start + len(rstripped)
     if not last_type:
         return idx, None
     while last_type.startswith("(") and last_type.endswith(")"):

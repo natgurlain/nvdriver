@@ -2670,6 +2670,39 @@ class RustHygieneTests(unittest.TestCase):
             [(ln, "str_eq") for ln in range(2, 17)],
         )
 
+        # Control-flow body braces must not extend the cast span (diff-mode baseline).
+        for idx, (old_src, new_src, body_line) in enumerate([
+            (
+                'fn f(s: &str) {\n    if s == "abc" as &str {\n        let _ = 1;\n    }\n}\n',
+                'fn f(s: &str) {\n    if s == "abc" as &str {\n        let _ = 2;\n    }\n}\n',
+                3,
+            ),
+            (
+                'fn f(s: &str) {\n    if s == "abc" as &str\n    {\n        let _ = 1;\n    }\n}\n',
+                'fn f(s: &str) {\n    if s == "abc" as &str\n    {\n        let _ = 2;\n    }\n}\n',
+                4,
+            ),
+            (
+                'fn f(bs: &[u8; 3]) {\n    if bs == b"abc" as &[u8; { 1 + 2 }] {\n        let _ = 1;\n    }\n}\n',
+                'fn f(bs: &[u8; 3]) {\n    if bs == b"abc" as &[u8; { 1 + 2 }] {\n        let _ = 2;\n    }\n}\n',
+                3,
+            ),
+        ]):
+            with self.subTest(body_case=idx):
+                self.assertEqual(
+                    [(f.line, f.check) for f in hygiene.scan_source("src/nvidia/src/a.rs", new_src, rule="banned")],
+                    [(2, "str_eq")],
+                )
+                self.assertEqual(
+                    hygiene.scan_source("src/nvidia/src/a.rs", new_src, rule="banned", only_lines={body_line}),
+                    [],
+                )
+                change = hygiene._diff_change_from_sources("src/nvidia/src/a.rs", old_src, new_src)
+                self.assertEqual(
+                    hygiene._scan_diff_entry("src/nvidia/src/a.rs", new_src, old_src, change, "banned"),
+                    [],
+                )
+
     def test_multiline_block_safety_preceded_by_code_rejected(self):
         bad_cases = [
             (
