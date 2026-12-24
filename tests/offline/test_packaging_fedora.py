@@ -867,7 +867,19 @@ class FedoraPackagingTests(unittest.TestCase):
             self.skipTest("rpmspec not installed")
         proc = subprocess.run([rpmspec, "-P", str(SPEC_PATH)], capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertNotIn("%{_udevrulesdir}", proc.stdout)
+        output = proc.stdout
+        if "%{_udevrulesdir}" in output:
+            # Non-Fedora hosts (e.g. Ubuntu CI) ship rpmspec without systemd-rpm-macros.
+            proc = subprocess.run(
+                [rpmspec, "-P", "-D", "_udevrulesdir /usr/lib/udev/rules.d", str(SPEC_PATH)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            output = proc.stdout
+        self.assertNotIn("%{_udevrulesdir}", output)
+        self.assertIn("/usr/lib/udev/rules.d/70-nvdriver.rules", output)
 
 
 if __name__ == "__main__":
