@@ -16,6 +16,7 @@ BuildRequires:  systemd-rpm-macros
 
 Requires:       dkms
 Requires(post): dkms
+Requires(post): python3
 Requires(preun): dkms
 Requires:       gcc
 Requires:       make
@@ -123,6 +124,51 @@ if command -v dkms >/dev/null 2>&1; then
                 fi
             fi
         fi
+        # DKMS can ignore copy failures in both mktarball and ldtarball.
+        verify_backup() {
+            python3 -I - "$backup" "$previous" "$kver" <<'PY'
+import os
+from pathlib import Path
+import re
+import sys
+import tarfile
+
+archive, version, kernel = sys.argv[1:]
+tree = Path("/var/lib/dkms/nvdriver") / version
+relative = Path(kernel) / os.uname().machine / "module"
+conf = tree / "source/dkms.conf"
+names = re.findall(r'^BUILT_MODULE_NAME\[\d+\]="(\w+)"$', conf.read_text(), re.M)
+files = [p for p in (tree / relative).iterdir() if p.name != "Module.symvers"]
+if (not names or any(not re.fullmatch(r"\w+\.ko(?:\.(?:gz|xz|zst))?", p.name) for p in files)
+        or sorted(p.name.split(".")[0] for p in files) != sorted(names)):
+    sys.exit("Incomplete DKMS module cache")
+expected = {Path("dkms_main_tree") / relative / p.name: p for p in files}
+expected[Path("dkms_binaries_only/dkms.conf")] = conf
+with tarfile.open(archive, "r:gz") as tar:
+    for member in tar:
+        path = Path(member.name)
+        if path.is_absolute() or ".." in path.parts or not (member.isfile() or member.isdir()):
+            sys.exit("Unexpected DKMS archive entry")
+        if member.isdir():
+            continue
+        if path not in expected:
+            if path in (Path("dkms_binaries_only/PACKAGE_NAME"), Path("dkms_binaries_only/PACKAGE_VERSION"),
+                        Path("dkms_main_tree") / relative / "Module.symvers"):
+                continue
+            if path.parent == Path("dkms_main_tree") / relative.parent / "log":
+                continue
+            sys.exit("Unexpected DKMS backup file: " + member.name)
+        source = expected.pop(path)
+        if source.is_symlink() or not source.is_file() or not member.size or source.stat().st_size != member.size:
+            sys.exit("Invalid DKMS backup file: " + member.name)
+        with tar.extractfile(member) as saved, source.open("rb") as cached:
+            for block in iter(lambda: saved.read(1024 * 1024), b""):
+                if block != cached.read(len(block)):
+                    sys.exit("DKMS backup mismatch: " + member.name)
+if expected:
+    sys.exit("Incomplete DKMS backup")
+PY
+        }
         restore_previous() {
             if [ -n "$backup" ]; then
                 # DKMS 3.2.2 imports the binaries, then tries to add the existing registration.
@@ -132,6 +178,7 @@ if command -v dkms >/dev/null 2>&1; then
                     0:*|3:*"DKMS tree already contains: nvdriver/$previous"*) ;;
                     *) echo "$output" >&2; return 1 ;;
                 esac
+                verify_backup || return 1
             fi
             # A failed build never reached install. Leave the installed files alone.
             [ "$install_attempted" -eq 0 ] || dkms install --force -m nvdriver -v "$previous" -k "$kver"
@@ -156,7 +203,7 @@ if command -v dkms >/dev/null 2>&1; then
                         continue
                     fi
                     backup="$tmp/previous.tar.gz"
-                    if ! dkms mktarball --binaries-only -m nvdriver -v "$previous" -k "$kver" --archive="$backup" || [ ! -s "$backup" ]; then
+                    if ! dkms mktarball --binaries-only -m nvdriver -v "$previous" -k "$kver" --archive="$backup" || ! verify_backup; then
                         all_ok=0
                         echo "nvdriver-dkms: cannot back up installed modules; skipping ${kver}." >&2
                         rm -f "$backup"
@@ -174,7 +221,7 @@ if command -v dkms >/dev/null 2>&1; then
                         echo "nvdriver-dkms: rollback of ${previous} on ${kver} failed. Repair before reboot.${backup:+ Backup: $backup}" >&2
                         continue
                     fi
-                    echo "nvdriver-dkms: ensure kernel-devel-${kver} and the pinned Rust toolchain in root's environment are installed, then run: dkms autoinstall" >&2
+                    echo "nvdriver-dkms: check kernel-devel-${kver} and root's Rust toolchain, then run: dkms build --force -m nvdriver -v %{version} -k ${kver} && dkms install --force -m nvdriver -v %{version} -k ${kver}" >&2
                 fi
                 if [ -n "$backup" ]; then
                     rm -f "$backup"
@@ -182,7 +229,7 @@ if command -v dkms >/dev/null 2>&1; then
                 fi
             else
                 all_ok=0
-                echo "nvdriver-dkms: kernel headers missing for ${kver}; install kernel-devel-${kver} and run: dkms autoinstall" >&2
+                echo "nvdriver-dkms: install kernel-devel-${kver}, then force a DKMS build and install for ${kver} (see packaging/fedora/README.md)." >&2
             fi
         done
     fi

@@ -66,9 +66,12 @@ Clean up the temporary build directory afterwards:
   (completing MokManager enrollment on reboot) before loading the modules, or
   use the default DKMS signing certificate created on the first DKMS build
   (typically `/var/lib/dkms/mok.pub`). If headers were missing or the initial
-  build failed, install `"kernel-devel-$(uname -r)"` (e.g.
-  `sudo dnf install "kernel-devel-$(uname -r)"`). Check the installed RPM
-  version even if DKMS still lists an older version:
+  build failed, install the headers for each affected kernel (e.g.
+  `sudo dnf install "kernel-devel-$(uname -r)"` for the running kernel).
+  Use the following procedure for failed builds, failed upgrades and signing
+  key changes. It registers the installed RPM version if necessary and forces
+  a rebuild and install for each kernel. `dkms autoinstall` can reuse binaries
+  restored from a previous build of the same version.
 
   ```sh
   (
@@ -77,19 +80,6 @@ Clean up the temporary build directory afterwards:
     if [ -z "$status" ]; then
       sudo dkms add -m nvdriver -v "$VER" || exit 1
     fi
-    sudo dkms autoinstall && sudo dkms status -m nvdriver -v "$VER"
-  )
-  ```
-
-  Verify that the running kernel shows `installed` and that the `.pub`
-  certificate exists before running `sudo mokutil --import /var/lib/dkms/mok.pub`
-  and completing MokManager enrollment on reboot. If you change the signing key
-  after installation, force a rebuild and reinstall for **each** installed
-  kernel (including the running kernel) before loading the modules:
-
-  ```sh
-  (
-    VER="$(rpm -q --qf '%{VERSION}\n' nvdriver-dkms)" || exit 1
     found=0
     missing=0
     for kdir in /lib/modules/*; do
@@ -112,25 +102,28 @@ Clean up the temporary build directory afterwards:
     if [ "$missing" -ne 0 ]; then
       exit 1
     fi
+    sudo dkms status -m nvdriver -v "$VER"
   )
   ```
 
-  (Directories without `vmlinuz` or `modules.dep` are skipped as stale
-  leftovers; you can also rebuild a single kernel with `-k <kver>` or remove
-  confirmed stale directories. If a previous version-changing upgrade left an
-  older DKMS version retained, check `dkms status -m nvdriver` and substitute
-  that version.)
+  Verify that every target kernel shows `installed` for the RPM version.
+  Directories without `vmlinuz` or `modules.dep` are skipped. With the default
+  key, check that the `.pub` certificate exists before running
+  `sudo mokutil --import /var/lib/dkms/mok.pub` and completing MokManager
+  enrollment on reboot.
 
   See [docs/INSTALL.md](../../docs/INSTALL.md) for details.
 
 ## If an upgrade fails
 
-Before rebuilding the same DKMS version, the RPM saves the installed modules
-for each affected kernel. If the rebuild or installation fails, it tries to
+Before rebuilding the same DKMS version, the RPM checks a backup against
+each kernel's module cache in `/var/lib/dkms`. If it cannot verify the backup
+(including when the cache is elsewhere), it skips that kernel. If the rebuild
+or installation fails, it tries to
 restore that kernel's previous modules. If rollback also fails, keep the
 backup named in the error message under `/var/lib/nvdriver-dkms/rollback.*`.
-Repair the installation and check `sudo dkms status -m nvdriver` for each
-affected kernel **before rebooting**.
+Fix the cause of the failure, then run the forced rebuild and install
+procedure above and verify each affected kernel **before rebooting**.
 
 ## Migrating from `./install.sh` (do not mix install methods)
 
@@ -150,15 +143,20 @@ If you previously ran `sudo bash tools/bind_dev_nodes.sh --bind`, inspect your
 current `/dev/nvidia*` mount sources first (for example with
 `findmnt -rn -o TARGET,SOURCE | grep '^/dev/nvidia'`), because
 `tools/bind_dev_nodes.sh --unbind` unmounts matching aliases without checking
-their source and could detach unrelated mounts. If unrelated `/dev/nvidia*`
-mounts are present, unmount each confirmed nvdriver alias directly. For
-example, if `/dev/nvidia0` is such a bind mount:
+their source and could detach unrelated mounts. Unmount each verified nvdriver
+alias directly, even if all mounts belong to nvdriver. If `--bind` created
+an empty file for the alias, remove that stub after unmounting. For example,
+for a verified `/dev/nvidia0` bind mount with a helper-created stub:
 
 ```sh
-sudo umount -- /dev/nvidia0
+sudo umount -- /dev/nvidia0 &&
+  if [ ! -L /dev/nvidia0 ] && [ -f /dev/nvidia0 ] && [ ! -s /dev/nvidia0 ]; then
+    sudo rm -- /dev/nvidia0
+  fi
 ```
 
-Repeat only for verified mounts. This leaves `/dev/nvidia-caps` alone;
+Leave pre-existing files, device nodes, symlinks and unrelated mounts alone.
+Do not remove anything under `/dev/nvidia-caps`;
 the helper's `--only` option does not restrict capability device cleanup.
 
 Then remove the package:

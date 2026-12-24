@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
 
@@ -292,6 +293,9 @@ class FedoraPackagingTests(unittest.TestCase):
             bin_dir.mkdir()
             state_dir = Path(td) / "dkms-state"
             state_dir.mkdir()
+            running_kver = os.uname().release
+            arch = os.uname().machine
+            cache = state_dir / "cache" / "nvdriver" / version
             log_path = Path(td) / "dkms.log"
             fake_dkms = bin_dir / "dkms"
             fake_dkms.write_text(
@@ -309,6 +313,8 @@ class FedoraPackagingTests(unittest.TestCase):
                 '    *) shift ;;\n'
                 '  esac\n'
                 'done\n'
+                'tree="$STATE/cache/nvdriver/$ver"\n'
+                'rel="$kver/$(uname -m)/module"\n'
                 'case "$cmd" in\n'
                 '  status)\n'
                 '    if [ "${FAKE_DKMS_STATUS_FAIL:-0}" = 1 ]; then exit 1; fi\n'
@@ -335,15 +341,35 @@ class FedoraPackagingTests(unittest.TestCase):
                 '    ;;\n'
                 '  mktarball)\n'
                 '    [ "${FAKE_BACKUP_FAIL:-0}" = 1 ] && exit 1\n'
-                '    echo "$ver/$kver" > "$archive"\n'
+                '    work="$(mktemp -d "$STATE/save.XXXXXXXX")"\n'
+                '    mkdir -p "$work/dkms_main_tree/$rel" "$work/dkms_binaries_only"\n'
+                '    cp "$tree/source/dkms.conf" "$work/dkms_binaries_only/"\n'
+                '    echo "$ver" > "$work/dkms_binaries_only/PACKAGE_VERSION"\n'
+                '    cp "$tree/$rel/"* "$work/dkms_main_tree/$rel/"\n'
+                '    case "${BAD_BACKUP:-}" in\n'
+                '      missing) rm "$work/dkms_main_tree/$rel/nvidia_rs.ko" ;;\n'
+                '      corrupt) echo BAD > "$work/dkms_main_tree/$rel/nvidia_rs.ko" ;;\n'
+                '      truncated) : > "$work/dkms_main_tree/$rel/nvidia_rs.ko" ;;\n'
+                '    esac\n'
+                '    COPYFILE_DISABLE=1 tar -czf "$archive" -C "$work" .\n'
                 '    ;;\n'
                 '  ldtarball)\n'
                 '    [ "${FAKE_LOAD_FAIL:-0}" = 1 ] && exit 3\n'
-                '    cp "$archive" "$STATE/restored"\n'
-                '    echo "DKMS tree already contains: nvdriver/$(cut -d/ -f1 "$archive")" >&2\n'
+                '    work="$(mktemp -d "$STATE/load.XXXXXXXX")"\n'
+                '    tar -xzf "$archive" -C "$work"\n'
+                '    ver="$(cat "$work/dkms_binaries_only/PACKAGE_VERSION")"\n'
+                '    for saved in "$work"/dkms_main_tree/*; do\n'
+                '      kver="${saved##*/}"\n'
+                '      dest="$STATE/cache/nvdriver/$ver/$kver/$(uname -m)/module"\n'
+                '      cp "$saved/$(uname -m)/module/"* "$dest/"\n'
+                '      [ "${BAD_RESTORE:-0}" = 0 ] || echo BAD > "$dest/nvidia_rs.ko"\n'
+                '      echo "$ver/$kver" > "$STATE/restored"\n'
+                '    done\n'
+                '    echo "DKMS tree already contains: nvdriver/$ver" >&2\n'
                 '    exit 3\n'
                 '    ;;\n'
                 '  build)\n'
+                '    if [ -d "$tree/$rel" ]; then echo NEW > "$tree/$rel/nvidia_rs.ko"; fi\n'
                 '    [ "${FAKE_DKMS_BUILD_FAIL:-0}" = 1 ] && exit 1\n'
                 '    : > "$STATE/built-$ver"\n'
                 '    exit 0\n'
@@ -387,6 +413,7 @@ class FedoraPackagingTests(unittest.TestCase):
                     _extract_spec_section(spec_text, section)
                     .replace("%{version}", ver)
                     .replace("/var/lib/nvdriver-dkms", str(state_dir))
+                    .replace("/var/lib/dkms", str(state_dir / "cache"))
                     .replace("%{_usrsrc}", str(usrsrc_dir))
                     .replace("/lib/modules/${kver}/build", hdr_expr)
                 )
@@ -403,6 +430,17 @@ class FedoraPackagingTests(unittest.TestCase):
                     else:
                         p.unlink()
                 log_path.write_text("", encoding="utf-8")
+                (cache / "source").mkdir(parents=True)
+                shutil.copyfile(REPO_ROOT / "dkms.conf", cache / "source/dkms.conf")
+                for kernel in (running_kver, "6.12.99-extra"):
+                    modules = cache / kernel / arch / "module"
+                    modules.mkdir(parents=True)
+                    for key, value in dkms.items():
+                        if key.startswith("BUILT_MODULE_NAME["):
+                            name = value.strip('"')
+                            suffix = ".ko" if name == "nvidia_rs" else ".ko.zst"
+                            (modules / (name + suffix)).write_bytes(b"OLD\n")
+                    (modules / "Module.symvers").touch()
 
             # 1) Fresh install: happy path (no --force, no marker).
             reset_state()
@@ -469,6 +507,9 @@ class FedoraPackagingTests(unittest.TestCase):
             # keeps registration via keep:%{version} without a "preserving DKMS version" warning.
             for label, extra_env, hdr_dir in (
                 ("backup_fail", {"FAKE_BACKUP_FAIL": "1"}, fake_headers),
+                ("backup_missing", {"BAD_BACKUP": "missing"}, fake_headers),
+                ("backup_corrupt", {"BAD_BACKUP": "corrupt"}, fake_headers),
+                ("backup_truncated", {"BAD_BACKUP": "truncated"}, fake_headers),
                 ("build_fail", {"FAKE_DKMS_BUILD_FAIL": "1"}, fake_headers),
                 ("install_fail", {"FAKE_DKMS_INSTALL_FAIL": "1"}, fake_headers),
                 ("missing_headers", {}, missing_headers),
@@ -482,10 +523,13 @@ class FedoraPackagingTests(unittest.TestCase):
                         env={**base_env, **extra_env}, capture_output=True, text=True, check=False,
                     )
                     self.assertEqual(post_res.returncode, 0, post_res.stderr)
-                    if label == "backup_fail":
+                    if label.startswith("backup_"):
                         self.assertNotIn("build --force", log_path.read_text(encoding="utf-8"))
                     if label in ("build_fail", "install_fail"):
                         self.assertTrue((state_dir / "restored").is_file())
+                        self.assertIn("dkms build --force", post_res.stderr)
+                        self.assertIn("dkms install --force", post_res.stderr)
+                    self.assertEqual((cache / running_kver / arch / "module/nvidia_rs.ko").read_bytes(), b"OLD\n")
                     self.assertFalse(list(state_dir.glob("rollback.*")))
                     self.assertEqual(
                         (state_dir / ".rpm_upgrade_keep").read_text(encoding="utf-8").strip(),
@@ -853,8 +897,20 @@ class FedoraPackagingTests(unittest.TestCase):
             self.assertIn("dkms remove", res_erase_fail.stderr)
             self.assertTrue((state_dir / f"reg-{version}").exists())
 
+            # A duplicate-registration result is not proof the old binaries were restored.
+            reset_state()
+            (state_dir / f"reg-{version}").touch()
+            (state_dir / f"inst-{version}").touch()
+            res = subprocess.run(
+                ["sh", "-c", render("post", version), "_", "2"],
+                env=dict(base_env, FAKE_DKMS_BUILD_FAIL="1", BAD_RESTORE="1"),
+                capture_output=True, text=True, check=False,
+            )
+            self.assertIn("DKMS backup mismatch", res.stderr)
+            self.assertNotIn("install --force", log_path.read_text())
+            self.assertIn(str(next(state_dir.glob("rollback.*/previous.tar.gz"))), res.stderr)
+
             # 9) Multi-kernel upgrade (A -> B): build/install B for extra installed kernel K2 too.
-            running_kver = subprocess.run(["uname", "-r"], capture_output=True, text=True, check=True).stdout.strip()
             mods_root = Path(td) / "multi-mods"
             (mods_root / running_kver / "build").mkdir(parents=True)
             (mods_root / "6.12.99-extra" / "build").mkdir(parents=True)
@@ -881,7 +937,9 @@ class FedoraPackagingTests(unittest.TestCase):
                     if load_fail == "1":
                         self.assertEqual(len(archives), 1)
                         self.assertIn(str(archives[0]), res.stderr)
-                        self.assertEqual(archives[0].read_text().strip(), f"{version}/6.12.99-extra")
+                        with tarfile.open(archives[0]) as backup:
+                            member = f"./dkms_main_tree/6.12.99-extra/{arch}/module/nvidia_rs.ko"
+                            self.assertEqual(backup.extractfile(member).read(), b"OLD\n")
                     else:
                         self.assertFalse(archives)
                         self.assertEqual((state_dir / "restored").read_text().strip(), f"{version}/6.12.99-extra")
@@ -1006,6 +1064,8 @@ class FedoraPackagingTests(unittest.TestCase):
         self.assertIn("findmnt -rn -o TARGET,SOURCE | grep '^/dev/nvidia'", readme)
         self.assertIn('status="$(sudo dkms status -m nvdriver -v "$VER")" || exit 1', readme)
         self.assertIn("sudo umount -- /dev/nvidia0", readme)
+        self.assertIn("[ ! -L /dev/nvidia0 ] && [ -f /dev/nvidia0 ] && [ ! -s /dev/nvidia0 ]", readme)
+        self.assertNotIn("sudo dkms autoinstall", readme)
         self.assertNotIn("sudo bash tools/bind_dev_nodes.sh --unbind", readme)
         self.assertNotIn("{SOURCES,SPECS}", readme)
         blocks = re.findall(r"```sh\n(.*?)```", readme, re.DOTALL)
