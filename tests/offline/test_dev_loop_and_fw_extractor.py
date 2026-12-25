@@ -1667,20 +1667,23 @@ class TestSelectedDeviceAliases(unittest.TestCase):
 
     def test_selective_unbind_scopes_caps_cleanup(self):
         cases = (
-            # (name, args, mounted, char_nodes, mountpoint_err, expect_caps_removed)
-            ("full_unbind_removes_caps", ["--unbind"], ("nvidiactl", "nvidia-uvm"), (), 0, True),
-            ("empty_only_preserves_caps", ["--unbind", "--only"], ("nvidiactl", "nvidia-uvm"), (), 0, False),
-            ("gpu_only_preserves_caps", ["--unbind", "--only", "nvidia12"], ("nvidia12", "nvidiactl"), (), 0, False),
-            ("modeset_only_preserves_caps", ["--unbind", "--only", "nvidia-modeset"], ("nvidia-modeset", "nvidia-uvm"), (), 0, False),
-            ("ctl_unbind_keeps_caps_when_uvm_mounted", ["--unbind", "--only", "nvidiactl"], ("nvidiactl", "nvidia-uvm"), (), 0, False),
-            ("uvm_unbind_keeps_caps_when_ctl_mounted", ["--unbind", "--only", "nvidia-uvm"], ("nvidiactl", "nvidia-uvm"), (), 0, False),
-            ("ctl_unbind_keeps_caps_when_uvm_char_node", ["--unbind", "--only", "nvidiactl"], ("nvidiactl",), ("nvidia-uvm",), 0, False),
-            ("ctl_unbind_keeps_caps_when_ctl_is_char_node", ["--unbind", "--only", "nvidiactl"], (), ("nvidiactl",), 0, False),
-            ("ctl_unbind_keeps_caps_on_mountpoint_error", ["--unbind", "--only", "nvidiactl"], (), (), 1, False),
-            ("ctl_unbind_removes_caps_when_uvm_absent", ["--unbind", "--only", "nvidiactl"], ("nvidiactl",), (), 0, True),
-            ("both_unbind_removes_caps", ["--unbind", "--only", "nvidiactl", "nvidia-uvm"], ("nvidiactl", "nvidia-uvm"), (), 0, True),
+            # (name, args, mounted, char_nodes, live_symlinks, broken_symlinks, mountpoint_err, expect_caps_removed)
+            ("full_unbind_removes_caps", ["--unbind"], ("nvidiactl", "nvidia-uvm"), (), (), (), 0, True),
+            ("empty_only_preserves_caps", ["--unbind", "--only"], ("nvidiactl", "nvidia-uvm"), (), (), (), 0, False),
+            ("gpu_only_preserves_caps", ["--unbind", "--only", "nvidia12"], ("nvidia12", "nvidiactl"), (), (), (), 0, False),
+            ("modeset_only_preserves_caps", ["--unbind", "--only", "nvidia-modeset"], ("nvidia-modeset", "nvidia-uvm"), (), (), (), 0, False),
+            ("ctl_unbind_keeps_caps_when_uvm_mounted", ["--unbind", "--only", "nvidiactl"], ("nvidiactl", "nvidia-uvm"), (), (), (), 0, False),
+            ("uvm_unbind_keeps_caps_when_ctl_mounted", ["--unbind", "--only", "nvidia-uvm"], ("nvidiactl", "nvidia-uvm"), (), (), (), 0, False),
+            ("ctl_unbind_keeps_caps_when_uvm_char_node", ["--unbind", "--only", "nvidiactl"], ("nvidiactl",), ("nvidia-uvm",), (), (), 0, False),
+            ("ctl_unbind_keeps_caps_when_ctl_is_char_node", ["--unbind", "--only", "nvidiactl"], (), ("nvidiactl",), (), (), 0, False),
+            ("uvm_unbind_keeps_caps_when_ctl_live_symlink", ["--unbind", "--only", "nvidia-uvm"], ("nvidia-uvm",), (), ("nvidiactl",), (), 0, False),
+            ("uvm_unbind_removes_caps_when_ctl_broken_symlink", ["--unbind", "--only", "nvidia-uvm"], ("nvidia-uvm",), (), (), ("nvidiactl",), 0, True),
+            ("ctl_unbind_removes_caps_when_ctl_is_symlink", ["--unbind", "--only", "nvidiactl"], (), (), ("nvidiactl",), (), 0, True),
+            ("ctl_unbind_keeps_caps_on_mountpoint_error", ["--unbind", "--only", "nvidiactl"], (), (), (), ("nvidiactl",), 1, False),
+            ("ctl_unbind_removes_caps_when_uvm_absent", ["--unbind", "--only", "nvidiactl"], ("nvidiactl",), (), (), (), 0, True),
+            ("both_unbind_removes_caps", ["--unbind", "--only", "nvidiactl", "nvidia-uvm"], ("nvidiactl", "nvidia-uvm"), (), (), (), 0, True),
         )
-        for name, args, mounted, char_nodes, mp_err, expect_removed in cases:
+        for name, args, mounted, char_nodes, live_symlinks, broken_symlinks, mp_err, expect_removed in cases:
             with self.subTest(case=name), tempfile.TemporaryDirectory() as td:
                 root = Path(td)
                 for subdir in ("dev/nvidia-caps", "sys", "proc", "bin"):
@@ -1698,9 +1701,12 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                         (root / "dev" / alias).write_text("")
                 for alias in char_nodes:
                     (root / "dev" / alias).write_text("char-node")
-                if mp_err:
-                    # A symlink isolates mountpoint error (fail-closed) from the -c check.
-                    (root / "dev/nvidiactl").symlink_to("missing-target")
+                for alias in live_symlinks:
+                    target = root / "dev" / f"nvidia-rs-live-{alias}"
+                    target.write_text("char-node")
+                    (root / "dev" / alias).symlink_to(target.name)
+                for alias in broken_symlinks:
+                    (root / "dev" / alias).symlink_to("missing-target")
                 script = root / "bind.sh"
                 script.write_text(sandboxed_bind_script(root).replace(" -c ", " -f "))
                 mount_state = root / "mounted"
