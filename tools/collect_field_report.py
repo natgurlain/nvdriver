@@ -351,36 +351,51 @@ def collect_dkms_status(
     limit = max(0, max_entries)
     src_entries, usr_src_vis = preflight.directory_entries(usr_src_root)
     all_source_trees: list[str] = []
+    src_inaccessible = False
+    src_unavailable = False
     if usr_src_vis == "visible":
         for entry in src_entries:
             if not entry.name.startswith("nvdriver-"):
                 continue
             try:
                 mode = entry.lstat().st_mode
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except PermissionError:
+                src_inaccessible = True
+                continue
             except OSError:
+                src_unavailable = True
                 continue
             if stat.S_ISDIR(mode):
                 all_source_trees.append(entry.name)
+        if src_unavailable:
+            usr_src_vis = "unavailable"
+        elif src_inaccessible:
+            usr_src_vis = "inaccessible"
     source_trees = all_source_trees[:limit]
     source_trees_truncated = len(all_source_trees) > limit
 
+    # install.sh writes non-empty regular unit files; ignore directories, FIFOs,
+    # 0-byte masks, and symlinks (including /dev/null masks) without following them.
     install_sh_units: list[str] = []
     units_dir = etc_root / "systemd/system"
     unit_states: list[str] = []
     for name in _INSTALL_SH_UNIT_NAMES:
         try:
-            (units_dir / name).lstat()
-        except FileNotFoundError:
-            unit_states.append("missing")
-        except NotADirectoryError:
+            st = (units_dir / name).lstat()
+        except (FileNotFoundError, NotADirectoryError):
             unit_states.append("missing")
         except PermissionError:
             unit_states.append("inaccessible")
         except OSError:
             unit_states.append("unavailable")
         else:
-            unit_states.append("visible")
-            install_sh_units.append(name)
+            if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                unit_states.append("visible")
+                install_sh_units.append(name)
+            else:
+                unit_states.append("missing")
     if "unavailable" in unit_states:
         install_sh_units_vis = "unavailable"
     elif "inaccessible" in unit_states:
@@ -751,15 +766,17 @@ def collect_report(
     return report
 
 
+def _longest_backtick_run(text: str) -> int:
+    return max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
+
+
 def _markdown_fence(text: str) -> str:
-    longest = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
-    return "`" * max(3, longest + 1)
+    return "`" * max(3, _longest_backtick_run(text) + 1)
 
 
 def _markdown_code_span(text: str) -> str:
     text = re.sub(r"[\r\n]+", " ", text)
-    longest = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
-    delim = "`" * (longest + 1)
+    delim = "`" * (_longest_backtick_run(text) + 1)
     if text.startswith("`") or text.endswith("`") or (text.startswith(" ") and text.endswith(" ")):
         return f"{delim} {text} {delim}"
     return f"{delim}{text}{delim}"
@@ -859,9 +876,12 @@ def format_markdown(report: dict[str, Any]) -> str:
         if source_trees:
             formatted_trees = ", ".join(_markdown_code_span(name) for name in source_trees)
             suffix = " _(truncated)_" if dkms.get("source_trees_truncated") else ""
+            if usr_src_vis != "visible":
+                suffix += f" _(visibility `{usr_src_vis}`)_"
             lines.append(f"- `/usr/src`: {formatted_trees}{suffix}")
         elif dkms.get("source_trees_truncated"):
-            lines.append("- `/usr/src`: _(truncated)_")
+            suffix = f" _(visibility `{usr_src_vis}`)_" if usr_src_vis != "visible" else ""
+            lines.append(f"- `/usr/src`: _(truncated)_{suffix}")
         elif usr_src_vis != "visible":
             lines.append(f"- `/usr/src`: visibility `{usr_src_vis}`")
         warning = dkms.get("mixed_install_warning")

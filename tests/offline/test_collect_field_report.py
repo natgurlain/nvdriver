@@ -734,6 +734,91 @@ class FieldReportCollectorTests(unittest.TestCase):
             self.assertEqual(inacc["usr_src_visibility"], "inaccessible")
             self.assertEqual(inacc["source_trees"], [])
 
+            # Per-entry lstat failures on /usr/src must degrade usr_src_visibility instead of
+            # reporting "visible" (e.g., directory readable without +x search permission).
+            class _FakeEntry:
+                def __init__(self, name: str, result: Any) -> None:
+                    self.name = name
+                    self._result = result
+
+                def lstat(self) -> os.stat_result:
+                    if isinstance(self._result, BaseException):
+                        raise self._result
+                    return self._result
+
+            dir_stat = (usr_src / "nvdriver-0.4.0").lstat()
+            for label, fake_entries, expected_trees, expected_vis in (
+                (
+                    "all_perm_denied",
+                    [_FakeEntry("nvdriver-0.4.0", PermissionError("denied"))],
+                    [],
+                    "inaccessible",
+                ),
+                (
+                    "partial_perm_denied",
+                    [
+                        _FakeEntry("nvdriver-0.4.0", dir_stat),
+                        _FakeEntry("nvdriver-0.4.1", PermissionError("denied")),
+                    ],
+                    ["nvdriver-0.4.0"],
+                    "inaccessible",
+                ),
+                (
+                    "io_error",
+                    [_FakeEntry("nvdriver-0.4.0", OSError("io"))],
+                    [],
+                    "unavailable",
+                ),
+                (
+                    "missing_race",
+                    [_FakeEntry("nvdriver-0.4.0", FileNotFoundError("gone"))],
+                    [],
+                    "visible",
+                ),
+            ):
+                with self.subTest(usr_src_case=label), mock.patch.object(
+                    collector.preflight, "directory_entries", return_value=(fake_entries, "visible")
+                ):
+                    res = collector.collect_dkms_status(
+                        usr_src_root=usr_src,
+                        etc_root=etc_root,
+                        which=lambda _name: None,
+                    )
+                    self.assertEqual(res["source_trees"], expected_trees)
+                    self.assertEqual(res["usr_src_visibility"], expected_vis)
+
+            # Non-unit entries (directory, FIFO, empty mask file, symlinks incl. /dev/null)
+            # must NOT trigger install_sh_units detection or mixed_install_warning.
+            real_target = root / "real_unit.service"
+            real_target.write_text("[Unit]\n", encoding="utf-8")
+            for kind in ("dir", "fifo", "empty", "dangling", "dev_null", "symlink_to_file"):
+                with self.subTest(unit_kind=kind), tempfile.TemporaryDirectory() as utd:
+                    u_etc = Path(utd) / "etc"
+                    u_dir = u_etc / "systemd/system"
+                    u_dir.mkdir(parents=True)
+                    marker = u_dir / "nvdriver-devnodes.service"
+                    if kind == "dir":
+                        marker.mkdir()
+                    elif kind == "fifo":
+                        os.mkfifo(marker)
+                    elif kind == "empty":
+                        marker.write_text("", encoding="utf-8")
+                    elif kind == "dangling":
+                        marker.symlink_to(Path(utd) / "missing")
+                    elif kind == "dev_null":
+                        marker.symlink_to("/dev/null")
+                    elif kind == "symlink_to_file":
+                        marker.symlink_to(real_target)
+                    non_unit_res = collector.collect_dkms_status(
+                        usr_src_root=root / "absent",
+                        etc_root=u_etc,
+                        which=lambda _name: "/usr/sbin/dkms",
+                        run_cmd=fake_dkms,
+                    )
+                    self.assertEqual(non_unit_res["install_sh_units"], [])
+                    self.assertEqual(non_unit_res["install_sh_units_visibility"], "missing")
+                    self.assertIsNone(non_unit_res["mixed_install_warning"])
+
             # PermissionError on systemd/system lstat must NOT emit false-positive units or warning,
             # and records install_sh_units_visibility == "inaccessible".
             with mock.patch.object(Path, "lstat", side_effect=PermissionError("denied")):
@@ -1006,6 +1091,34 @@ class FieldReportCollectorTests(unittest.TestCase):
         md_none = collector.format_markdown(report)
         self.assertIn("`dkms`: not installed", md_none)
         self.assertIn("`/usr/src`: visibility `inaccessible`", md_none)
+
+        report["dkms"] = {
+            "status": "not_installed",
+            "entries": [],
+            "truncated": False,
+            "source_trees": ["nvdriver-0.4.0"],
+            "source_trees_truncated": False,
+            "usr_src_visibility": "inaccessible",
+            "install_sh_units": [],
+            "install_sh_units_visibility": "missing",
+            "mixed_install_warning": None,
+        }
+        md_partial = collector.format_markdown(report)
+        self.assertIn("- `/usr/src`: `nvdriver-0.4.0` _(visibility `inaccessible`)_", md_partial)
+
+        report["dkms"] = {
+            "status": "not_installed",
+            "entries": [],
+            "truncated": False,
+            "source_trees": [],
+            "source_trees_truncated": True,
+            "usr_src_visibility": "unavailable",
+            "install_sh_units": [],
+            "install_sh_units_visibility": "missing",
+            "mixed_install_warning": None,
+        }
+        md_trunc_vis = collector.format_markdown(report)
+        self.assertIn("- `/usr/src`: _(truncated)_ _(visibility `unavailable`)_", md_trunc_vis)
 
 
 if __name__ == "__main__":
