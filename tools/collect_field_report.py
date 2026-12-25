@@ -396,14 +396,28 @@ def collect_dkms_status(
     dkms_bin = which("dkms")
     if not dkms_bin and (dkms_sbin_candidates is not None or which is preflight.shutil.which):
         candidates = _DKMS_SBIN_CANDIDATES if dkms_sbin_candidates is None else dkms_sbin_candidates
+        fallback_perm_denied = False
+        fallback_unavailable = False
         for cand in candidates:
             try:
-                is_exec = cand.is_file() and os.access(cand, os.X_OK)
-            except OSError:
+                is_file = cand.is_file()
+            except PermissionError:
+                fallback_perm_denied = True
                 continue
-            if is_exec:
+            except OSError:
+                fallback_unavailable = True
+                continue
+            if not is_file:
+                continue
+            if os.access(cand, os.X_OK):
                 dkms_bin = str(cand)
                 break
+            fallback_perm_denied = True
+        if not dkms_bin:
+            if fallback_perm_denied:
+                status = "permission_denied"
+            elif fallback_unavailable:
+                status = "unavailable"
     if dkms_bin:
         try:
             proc = run_cmd(
@@ -851,6 +865,9 @@ def format_markdown(report: dict[str, Any]) -> str:
         warning = dkms.get("mixed_install_warning")
         if warning:
             lines.append(f"- **Warning:** {warning}")
+        install_sh_units_vis = dkms.get("install_sh_units_visibility")
+        if install_sh_units_vis and install_sh_units_vis not in ("visible", "missing"):
+            lines.append(f"- `install.sh` units: visibility `{install_sh_units_vis}`")
 
     summary_text = preflight.format_summary(pf)
     summary_fence = _markdown_fence(summary_text)

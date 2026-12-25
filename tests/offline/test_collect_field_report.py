@@ -782,6 +782,49 @@ class FieldReportCollectorTests(unittest.TestCase):
             self.assertEqual(sbin_fallback["status"], "ok")
             self.assertEqual(seen_kwargs["cmd"], [str(fake_sbin), "status", "-m", "nvdriver"])
 
+            # All fallback candidates raising PermissionError reports permission_denied.
+            with mock.patch.object(Path, "is_file", flaky_is_file):
+                all_denied = collector.collect_dkms_status(
+                    usr_src_root=root / "absent",
+                    etc_root=etc_root,
+                    which=lambda _name: None,
+                    dkms_sbin_candidates=(denied_sbin,),
+                    run_cmd=fake_dkms,
+                )
+            self.assertEqual(all_denied["status"], "permission_denied")
+
+            # Existing non-executable fallback candidate with no executable match reports permission_denied.
+            non_exec_sbin = root / "non_exec/dkms"
+            non_exec_sbin.parent.mkdir()
+            non_exec_sbin.write_text("#!/bin/sh\n", encoding="utf-8")
+            non_exec_sbin.chmod(0o644)
+            non_exec_res = collector.collect_dkms_status(
+                usr_src_root=root / "absent",
+                etc_root=etc_root,
+                which=lambda _name: None,
+                dkms_sbin_candidates=(non_exec_sbin,),
+                run_cmd=fake_dkms,
+            )
+            self.assertEqual(non_exec_res["status"], "permission_denied")
+
+            # Non-permission OSError on fallback candidate reports unavailable.
+            io_err_sbin = root / "io_err/dkms"
+
+            def io_err_is_file(self_path: Path) -> bool:
+                if self_path == io_err_sbin:
+                    raise OSError("io")
+                return real_is_file(self_path)
+
+            with mock.patch.object(Path, "is_file", io_err_is_file):
+                io_err_res = collector.collect_dkms_status(
+                    usr_src_root=root / "absent",
+                    etc_root=etc_root,
+                    which=lambda _name: None,
+                    dkms_sbin_candidates=(io_err_sbin,),
+                    run_cmd=fake_dkms,
+                )
+            self.assertEqual(io_err_res["status"], "unavailable")
+
             # max_entries=0 still flags mixed_install_warning and truncation notices for both lists.
             zero_cap = collector.collect_dkms_status(
                 usr_src_root=usr_src,
@@ -851,6 +894,7 @@ class FieldReportCollectorTests(unittest.TestCase):
         self.assertEqual(dkms["source_trees"], ["nvdriver-0.4.0-<HOST>"])
         self.assertIn("`/usr/src`: `nvdriver-0.4.0-<HOST>`", md)
         self.assertIn("**Warning:** DKMS artifacts and install.sh systemd units are both present", md)
+        self.assertNotIn("`install.sh` units: visibility", md)
 
         # Colliding short hostnames must not corrupt static DKMS structured fields.
         for colliding in ("dkms", "nvdriver", "tune", "ok"):
@@ -893,6 +937,22 @@ class FieldReportCollectorTests(unittest.TestCase):
         md_empty = collector.format_markdown(report)
         self.assertIn("`dkms`: no `nvdriver` entries registered", md_empty)
         self.assertIn("``nvdriver-0.4.0`weird ## injected`` _(truncated)_", md_empty)
+        self.assertNotIn("`install.sh` units: visibility", md_empty)
+
+        report["dkms"] = {
+            "status": "permission_denied",
+            "entries": [],
+            "truncated": False,
+            "source_trees": [],
+            "source_trees_truncated": False,
+            "usr_src_visibility": "visible",
+            "install_sh_units": [],
+            "install_sh_units_visibility": "inaccessible",
+            "mixed_install_warning": None,
+        }
+        md_perm = collector.format_markdown(report)
+        self.assertIn("- `dkms`: status `permission_denied`", md_perm)
+        self.assertIn("- `install.sh` units: visibility `inaccessible`", md_perm)
 
         report["dkms"] = {
             "status": "ok",
