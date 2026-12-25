@@ -400,14 +400,16 @@ def collect_dkms_status(
         fallback_unavailable = False
         for cand in candidates:
             try:
-                is_file = cand.is_file()
+                mode = cand.stat().st_mode
+            except (FileNotFoundError, NotADirectoryError):
+                continue
             except PermissionError:
                 fallback_perm_denied = True
                 continue
             except OSError:
                 fallback_unavailable = True
                 continue
-            if not is_file:
+            if not stat.S_ISREG(mode):
                 continue
             if os.access(cand, os.X_OK):
                 dkms_bin = str(cand)

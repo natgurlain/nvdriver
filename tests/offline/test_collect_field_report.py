@@ -764,14 +764,23 @@ class FieldReportCollectorTests(unittest.TestCase):
 
             # PermissionError on first sbin candidate falls through cleanly to next candidate.
             denied_sbin = root / "denied/dkms"
-            real_is_file = Path.is_file
+            missing_sbin = root / "missing/dkms"
+            not_dir_sbin = root / "not_dir/dkms"
+            io_err_sbin = root / "io_err/dkms"
+            real_stat = Path.stat
 
-            def flaky_is_file(self_path: Path) -> bool:
+            def flaky_stat(self_path: Path, *args: Any, **kwargs: Any) -> os.stat_result:
                 if self_path == denied_sbin:
                     raise PermissionError("denied")
-                return real_is_file(self_path)
+                if self_path == missing_sbin:
+                    raise FileNotFoundError("missing")
+                if self_path == not_dir_sbin:
+                    raise NotADirectoryError("not a directory")
+                if self_path == io_err_sbin:
+                    raise OSError("io")
+                return real_stat(self_path, *args, **kwargs)
 
-            with mock.patch.object(Path, "is_file", flaky_is_file):
+            with mock.patch.object(Path, "stat", flaky_stat):
                 sbin_fallback = collector.collect_dkms_status(
                     usr_src_root=root / "absent",
                     etc_root=etc_root,
@@ -783,7 +792,7 @@ class FieldReportCollectorTests(unittest.TestCase):
             self.assertEqual(seen_kwargs["cmd"], [str(fake_sbin), "status", "-m", "nvdriver"])
 
             # All fallback candidates raising PermissionError reports permission_denied.
-            with mock.patch.object(Path, "is_file", flaky_is_file):
+            with mock.patch.object(Path, "stat", flaky_stat):
                 all_denied = collector.collect_dkms_status(
                     usr_src_root=root / "absent",
                     etc_root=etc_root,
@@ -792,6 +801,17 @@ class FieldReportCollectorTests(unittest.TestCase):
                     run_cmd=fake_dkms,
                 )
             self.assertEqual(all_denied["status"], "permission_denied")
+
+            # Missing/NotADirectoryError fallback candidates remain not_installed.
+            with mock.patch.object(Path, "stat", flaky_stat):
+                absent_res = collector.collect_dkms_status(
+                    usr_src_root=root / "absent",
+                    etc_root=etc_root,
+                    which=lambda _name: None,
+                    dkms_sbin_candidates=(missing_sbin, not_dir_sbin),
+                    run_cmd=fake_dkms,
+                )
+            self.assertEqual(absent_res["status"], "not_installed")
 
             # Existing non-executable fallback candidate with no executable match reports permission_denied.
             non_exec_sbin = root / "non_exec/dkms"
@@ -808,14 +828,7 @@ class FieldReportCollectorTests(unittest.TestCase):
             self.assertEqual(non_exec_res["status"], "permission_denied")
 
             # Non-permission OSError on fallback candidate reports unavailable.
-            io_err_sbin = root / "io_err/dkms"
-
-            def io_err_is_file(self_path: Path) -> bool:
-                if self_path == io_err_sbin:
-                    raise OSError("io")
-                return real_is_file(self_path)
-
-            with mock.patch.object(Path, "is_file", io_err_is_file):
+            with mock.patch.object(Path, "stat", flaky_stat):
                 io_err_res = collector.collect_dkms_status(
                     usr_src_root=root / "absent",
                     etc_root=etc_root,
@@ -824,6 +837,18 @@ class FieldReportCollectorTests(unittest.TestCase):
                     run_cmd=fake_dkms,
                 )
             self.assertEqual(io_err_res["status"], "unavailable")
+
+            # Directory matching a fallback candidate path is skipped.
+            dir_sbin = root / "dir_sbin/dkms"
+            dir_sbin.mkdir(parents=True)
+            dir_res = collector.collect_dkms_status(
+                usr_src_root=root / "absent",
+                etc_root=etc_root,
+                which=lambda _name: None,
+                dkms_sbin_candidates=(dir_sbin,),
+                run_cmd=fake_dkms,
+            )
+            self.assertEqual(dir_res["status"], "not_installed")
 
             # max_entries=0 still flags mixed_install_warning and truncation notices for both lists.
             zero_cap = collector.collect_dkms_status(
