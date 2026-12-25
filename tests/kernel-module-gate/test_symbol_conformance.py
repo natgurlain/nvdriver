@@ -503,12 +503,14 @@ class TestSymbolConformance(unittest.TestCase):
             subprocess.run(["as", "-o", str(ko)], input=".text\n.globl f\nf:\nret\n", text=True, check=True)
             self.assertEqual(bridge_modversions.read_elf_modversions(ko), {})
 
-            # Fixed __versions section.
+            # Fixed __versions section matched to the reader's unsigned-long width.
+            ulong_size = struct.calcsize("N")
+            crc_dir = ".quad" if ulong_size == 8 else ".long"
             fixed = (
                 '.section __versions,"a"\n'
-                ".quad 0x12345678\n"
+                f"{crc_dir} 0x12345678\n"
                 '.ascii "foo_sym"\n'
-                ".zero 49\n"
+                f".zero {57 - ulong_size}\n"
             )
             subprocess.run(["as", "-o", str(ko)], input=fixed, text=True, check=True)
             self.assertEqual(bridge_modversions.read_elf_modversions(ko), {"foo_sym": "0x12345678"})
