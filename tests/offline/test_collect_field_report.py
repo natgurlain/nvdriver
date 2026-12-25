@@ -734,9 +734,9 @@ class FieldReportCollectorTests(unittest.TestCase):
             self.assertEqual(inacc["usr_src_visibility"], "inaccessible")
             self.assertEqual(inacc["source_trees"], [])
 
-            # PermissionError on systemd/system lstat must NOT emit false-positive units or warning.
+            # PermissionError on systemd/system lstat must NOT emit false-positive units or warning,
+            # and records install_sh_units_visibility == "inaccessible".
             with mock.patch.object(Path, "lstat", side_effect=PermissionError("denied")):
-                # Use a separate empty usr_src so only lstat is tested.
                 unsearchable = collector.collect_dkms_status(
                     usr_src_root=root / "absent",
                     etc_root=etc_root,
@@ -744,11 +744,47 @@ class FieldReportCollectorTests(unittest.TestCase):
                     run_cmd=fake_dkms,
                 )
             self.assertEqual(unsearchable["install_sh_units"], [])
+            self.assertEqual(unsearchable["install_sh_units_visibility"], "inaccessible")
             self.assertIsNone(unsearchable["mixed_install_warning"])
 
-            # max_entries=0 still flags mixed_install_warning and truncation notice.
-            zero_cap = collector.collect_dkms_status(
+            # Standard sbin fallback finds executable dkms when PATH lookup returns None.
+            fake_sbin = root / "sbin/dkms"
+            fake_sbin.parent.mkdir()
+            fake_sbin.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_sbin.chmod(0o755)
+            sbin_res = collector.collect_dkms_status(
                 usr_src_root=root / "absent",
+                etc_root=etc_root,
+                which=lambda _name: None,
+                dkms_sbin_candidates=(fake_sbin,),
+                run_cmd=fake_dkms,
+            )
+            self.assertEqual(sbin_res["status"], "ok")
+            self.assertEqual(seen_kwargs["cmd"], [str(fake_sbin), "status", "-m", "nvdriver"])
+
+            # PermissionError on first sbin candidate falls through cleanly to next candidate.
+            denied_sbin = root / "denied/dkms"
+            real_is_file = Path.is_file
+
+            def flaky_is_file(self_path: Path) -> bool:
+                if self_path == denied_sbin:
+                    raise PermissionError("denied")
+                return real_is_file(self_path)
+
+            with mock.patch.object(Path, "is_file", flaky_is_file):
+                sbin_fallback = collector.collect_dkms_status(
+                    usr_src_root=root / "absent",
+                    etc_root=etc_root,
+                    which=lambda _name: None,
+                    dkms_sbin_candidates=(denied_sbin, fake_sbin),
+                    run_cmd=fake_dkms,
+                )
+            self.assertEqual(sbin_fallback["status"], "ok")
+            self.assertEqual(seen_kwargs["cmd"], [str(fake_sbin), "status", "-m", "nvdriver"])
+
+            # max_entries=0 still flags mixed_install_warning and truncation notices for both lists.
+            zero_cap = collector.collect_dkms_status(
+                usr_src_root=usr_src,
                 etc_root=etc_root,
                 which=lambda _name: "/usr/sbin/dkms",
                 run_cmd=fake_dkms,
@@ -757,6 +793,8 @@ class FieldReportCollectorTests(unittest.TestCase):
             self.assertEqual(zero_cap["status"], "ok")
             self.assertEqual(zero_cap["entries"], [])
             self.assertTrue(zero_cap["truncated"])
+            self.assertEqual(zero_cap["source_trees"], [])
+            self.assertTrue(zero_cap["source_trees_truncated"])
             self.assertIsNotNone(zero_cap["mixed_install_warning"])
 
             # source_trees-only (dkms missing) still flags mixed_install_warning.
@@ -766,6 +804,7 @@ class FieldReportCollectorTests(unittest.TestCase):
                 which=lambda _name: None,
             )
             self.assertEqual(src_only["status"], "not_installed")
+            self.assertEqual(src_only["install_sh_units_visibility"], "visible")
             self.assertIsNotNone(src_only["mixed_install_warning"])
 
     def test_dkms_redaction_and_markdown_rendering(self) -> None:
@@ -822,7 +861,9 @@ class FieldReportCollectorTests(unittest.TestCase):
                     "truncated": True,
                     "source_trees": [],
                     "usr_src_visibility": "visible",
+                    "source_trees_truncated": True,
                     "install_sh_units": ["nvdriver-tune.service"],
+                    "install_sh_units_visibility": "visible",
                     "mixed_install_warning": (
                         "DKMS artifacts and install.sh systemd units are both present; "
                         "check for a mixed DKMS and install.sh install."
@@ -830,37 +871,43 @@ class FieldReportCollectorTests(unittest.TestCase):
                 }}, hostname=colliding, users=())
                 self.assertEqual(red["dkms"]["status"], "ok")
                 self.assertEqual(red["dkms"]["install_sh_units"], ["nvdriver-tune.service"])
+                self.assertEqual(red["dkms"]["install_sh_units_visibility"], "visible")
                 self.assertEqual(
                     red["dkms"]["mixed_install_warning"],
                     "DKMS artifacts and install.sh systemd units are both present; "
                     "check for a mixed DKMS and install.sh install.",
                 )
 
-        # Remaining Markdown branches: empty, truncated with empty entries, error, backticked source_trees.
+        # Remaining Markdown branches: empty, truncated with empty entries, backticked/newline source_trees.
         report["dkms"] = {
             "status": "empty",
             "entries": [],
             "truncated": False,
-            "source_trees": ["nvdriver-0.4.0`weird"],
+            "source_trees": ["nvdriver-0.4.0`weird\n## injected"],
+            "source_trees_truncated": True,
             "usr_src_visibility": "visible",
             "install_sh_units": [],
+            "install_sh_units_visibility": "missing",
             "mixed_install_warning": None,
         }
         md_empty = collector.format_markdown(report)
         self.assertIn("`dkms`: no `nvdriver` entries registered", md_empty)
-        self.assertIn("``nvdriver-0.4.0`weird``", md_empty)
+        self.assertIn("``nvdriver-0.4.0`weird ## injected`` _(truncated)_", md_empty)
 
         report["dkms"] = {
             "status": "ok",
             "entries": [],
             "truncated": True,
             "source_trees": [],
+            "source_trees_truncated": True,
             "usr_src_visibility": "visible",
             "install_sh_units": [],
+            "install_sh_units_visibility": "missing",
             "mixed_install_warning": None,
         }
         md_trunc = collector.format_markdown(report)
         self.assertIn("- _(output truncated)_", md_trunc)
+        self.assertIn("- `/usr/src`: _(truncated)_", md_trunc)
 
         report["dkms"] = {
             "status": "not_installed",

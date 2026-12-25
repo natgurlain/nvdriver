@@ -30,6 +30,7 @@ DEFAULT_DMESG_LINES = 80
 DEFAULT_USR_SRC_ROOT = Path("/usr/src")
 MAX_DKMS_ENTRIES = 64
 _INSTALL_SH_UNIT_NAMES = ("nvdriver-devnodes.service", "nvdriver-tune.service")
+_DKMS_SBIN_CANDIDATES = (Path("/usr/sbin/dkms"), Path("/sbin/dkms"))
 DEFAULT_LIB_DIRS = (
     Path("/usr/lib/x86_64-linux-gnu"),
     Path("/usr/lib/aarch64-linux-gnu"),
@@ -83,7 +84,9 @@ _PRESERVED_KEYS = frozenset({
     "usr_src_visibility",
     "parameters_visibility",
     "truncated",
+    "source_trees_truncated",
     "install_sh_units",
+    "install_sh_units_visibility",
     "mixed_install_warning",
     "host_architecture",
     "id",
@@ -342,10 +345,12 @@ def collect_dkms_status(
     run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     timeout_s: float = 5.0,
     max_entries: int = MAX_DKMS_ENTRIES,
+    dkms_sbin_candidates: tuple[Path, ...] | None = None,
 ) -> dict[str, Any]:
     """Read-only DKMS status and /usr/src/nvdriver-* discovery; never uses sudo."""
+    limit = max(0, max_entries)
     src_entries, usr_src_vis = preflight.directory_entries(usr_src_root)
-    source_trees: list[str] = []
+    all_source_trees: list[str] = []
     if usr_src_vis == "visible":
         for entry in src_entries:
             if not entry.name.startswith("nvdriver-"):
@@ -355,21 +360,50 @@ def collect_dkms_status(
             except OSError:
                 continue
             if stat.S_ISDIR(mode):
-                source_trees.append(entry.name)
+                all_source_trees.append(entry.name)
+    source_trees = all_source_trees[:limit]
+    source_trees_truncated = len(all_source_trees) > limit
 
     install_sh_units: list[str] = []
     units_dir = etc_root / "systemd/system"
+    unit_states: list[str] = []
     for name in _INSTALL_SH_UNIT_NAMES:
         try:
             (units_dir / name).lstat()
+        except FileNotFoundError:
+            unit_states.append("missing")
+        except NotADirectoryError:
+            unit_states.append("missing")
+        except PermissionError:
+            unit_states.append("inaccessible")
         except OSError:
-            continue
-        install_sh_units.append(name)
+            unit_states.append("unavailable")
+        else:
+            unit_states.append("visible")
+            install_sh_units.append(name)
+    if "unavailable" in unit_states:
+        install_sh_units_vis = "unavailable"
+    elif "inaccessible" in unit_states:
+        install_sh_units_vis = "inaccessible"
+    elif "visible" in unit_states:
+        install_sh_units_vis = "visible"
+    else:
+        install_sh_units_vis = "missing"
 
     status = "not_installed"
     entries: list[str] = []
     truncated = False
     dkms_bin = which("dkms")
+    if not dkms_bin and (dkms_sbin_candidates is not None or which is preflight.shutil.which):
+        candidates = _DKMS_SBIN_CANDIDATES if dkms_sbin_candidates is None else dkms_sbin_candidates
+        for cand in candidates:
+            try:
+                is_exec = cand.is_file() and os.access(cand, os.X_OK)
+            except OSError:
+                continue
+            if is_exec:
+                dkms_bin = str(cand)
+                break
     if dkms_bin:
         try:
             proc = run_cmd(
@@ -399,11 +433,10 @@ def collect_dkms_status(
                     status = "empty"
                 else:
                     status = "ok"
-                    limit = max(0, max_entries)
                     entries = all_entries[:limit]
                     truncated = len(all_entries) > limit
 
-    has_dkms = bool(status == "ok" or source_trees)
+    has_dkms = bool(status == "ok" or all_source_trees)
     mixed_install_warning = (
         "DKMS artifacts and install.sh systemd units are both present; check for a mixed DKMS and install.sh install."
         if has_dkms and install_sh_units
@@ -414,8 +447,10 @@ def collect_dkms_status(
         "entries": entries,
         "truncated": truncated,
         "source_trees": source_trees,
+        "source_trees_truncated": source_trees_truncated,
         "usr_src_visibility": usr_src_vis,
         "install_sh_units": install_sh_units,
+        "install_sh_units_visibility": install_sh_units_vis,
         "mixed_install_warning": mixed_install_warning,
     }
 
@@ -706,6 +741,7 @@ def _markdown_fence(text: str) -> str:
 
 
 def _markdown_code_span(text: str) -> str:
+    text = re.sub(r"[\r\n]+", " ", text)
     longest = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
     delim = "`" * (longest + 1)
     if text.startswith("`") or text.endswith("`") or (text.startswith(" ") and text.endswith(" ")):
@@ -806,7 +842,10 @@ def format_markdown(report: dict[str, Any]) -> str:
         usr_src_vis = dkms.get("usr_src_visibility", "unknown")
         if source_trees:
             formatted_trees = ", ".join(_markdown_code_span(name) for name in source_trees)
-            lines.append(f"- `/usr/src`: {formatted_trees}")
+            suffix = " _(truncated)_" if dkms.get("source_trees_truncated") else ""
+            lines.append(f"- `/usr/src`: {formatted_trees}{suffix}")
+        elif dkms.get("source_trees_truncated"):
+            lines.append("- `/usr/src`: _(truncated)_")
         elif usr_src_vis != "visible":
             lines.append(f"- `/usr/src`: visibility `{usr_src_vis}`")
         warning = dkms.get("mixed_install_warning")
