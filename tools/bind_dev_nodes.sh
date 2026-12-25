@@ -227,18 +227,17 @@ unbind_one() {
 }
 
 # True when a control/UVM alias path is still an active mount (or mountpoint
-# cannot confirm it is unmounted, fail-closed), a non-symlink char device node,
-# or an unselected symlink pointing to a live char device node.
+# cannot confirm it is unmounted, fail-closed) or resolves to a live char
+# device node (including symlinks that unbind_one leaves intact).
 caps_alias_still_active() {
     local p="$1"
-    local alias="${p##*/}"
     if [ -e "$p" ] || [ -L "$p" ]; then
         local rc=0
         mountpoint --nofollow -q -- "$p" 2>/dev/null || rc=$?
         if [ "$rc" -ne 32 ]; then
             return 0
         fi
-        if [ -c "$p" ] && { [ ! -L "$p" ] || ! selected "$alias"; }; then
+        if [ -c "$p" ]; then
             return 0
         fi
     fi

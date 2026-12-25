@@ -1678,7 +1678,8 @@ class TestSelectedDeviceAliases(unittest.TestCase):
             ("ctl_unbind_keeps_caps_when_ctl_is_char_node", ["--unbind", "--only", "nvidiactl"], (), ("nvidiactl",), (), (), 0, False),
             ("uvm_unbind_keeps_caps_when_ctl_live_symlink", ["--unbind", "--only", "nvidia-uvm"], ("nvidia-uvm",), (), ("nvidiactl",), (), 0, False),
             ("uvm_unbind_removes_caps_when_ctl_broken_symlink", ["--unbind", "--only", "nvidia-uvm"], ("nvidia-uvm",), (), (), ("nvidiactl",), 0, True),
-            ("ctl_unbind_removes_caps_when_ctl_is_symlink", ["--unbind", "--only", "nvidiactl"], (), (), ("nvidiactl",), (), 0, True),
+            ("ctl_unbind_keeps_caps_when_ctl_is_live_symlink", ["--unbind", "--only", "nvidiactl"], (), (), ("nvidiactl",), (), 0, False),
+            ("ctl_unbind_removes_caps_when_ctl_broken_symlink", ["--unbind", "--only", "nvidiactl"], (), (), (), ("nvidiactl",), 0, True),
             ("ctl_unbind_keeps_caps_on_mountpoint_error", ["--unbind", "--only", "nvidiactl"], (), (), (), ("nvidiactl",), 1, False),
             ("ctl_unbind_removes_caps_when_uvm_absent", ["--unbind", "--only", "nvidiactl"], ("nvidiactl",), (), (), (), 0, True),
             ("both_unbind_removes_caps", ["--unbind", "--only", "nvidiactl", "nvidia-uvm"], ("nvidiactl", "nvidia-uvm"), (), (), (), 0, True),
@@ -1739,6 +1740,10 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                 )
                 actual_remaining = set(mount_state.read_text().splitlines())
                 self.assertEqual(actual_remaining, expected_remaining, name)
+                for alias in live_symlinks:
+                    link = root / "dev" / alias
+                    self.assertTrue(link.is_symlink(), f"{name}: expected symlink {alias} preserved")
+                    self.assertEqual(link.resolve(), (root / "dev" / f"nvidia-rs-live-{alias}").resolve(), name)
                 caps_dir = root / "dev/nvidia-caps"
                 if expect_removed:
                     self.assertFalse(caps_dir.exists(), f"{name}: expected /dev/nvidia-caps removed")
