@@ -60,6 +60,8 @@ _DMESG_FILTER_RE = re.compile(r"nvidia_rs|nv_rs|NVRM|\bXid\b|vfio-pci", re.IGNOR
 # The boot command line names disks by serial, volume groups by host (fedora_<host>) and network settings.
 _DMESG_DROP_RE = re.compile(r"command line", re.IGNORECASE)
 _LIBCUDA_VER_RE = re.compile(r"^libcuda\.so\.(\d+(?:\.\d+)+)$")
+# Matches DKMS 3.x ("nvdriver/0.4.0, ...") and 2.x ("nvdriver, 0.4.0, ...") status records.
+_DKMS_RECORD_RE = re.compile(r"^nvdriver(?:/|,\s*)[^,:\s]+(?:,\s*[^,:\s]+)*:\s*\S")
 _UUID_RE = re.compile(
     r"\b(?:(GPU|MIG)-)?(?:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32})\b"
 )
@@ -459,7 +461,11 @@ def collect_dkms_status(
             if proc.returncode != 0:
                 status = "error"
             else:
-                all_entries = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+                all_entries = [
+                    stripped
+                    for line in (proc.stdout or "").splitlines()
+                    if (stripped := line.strip()) and _DKMS_RECORD_RE.match(stripped)
+                ]
                 if not all_entries:
                     status = "empty"
                 else:

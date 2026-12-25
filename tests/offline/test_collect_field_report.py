@@ -960,6 +960,67 @@ class FieldReportCollectorTests(unittest.TestCase):
             self.assertEqual(src_only["install_sh_units_visibility"], "visible")
             self.assertIsNotNone(src_only["mixed_install_warning"])
 
+            # source_trees-only with max_entries=0 still flags mixed_install_warning and truncation.
+            src_only_zero = collector.collect_dkms_status(
+                usr_src_root=usr_src,
+                etc_root=etc_root,
+                which=lambda _name: None,
+                max_entries=0,
+            )
+            self.assertEqual(src_only_zero["status"], "not_installed")
+            self.assertEqual(src_only_zero["source_trees"], [])
+            self.assertTrue(src_only_zero["source_trees_truncated"])
+            self.assertEqual(src_only_zero["install_sh_units"], ["nvdriver-devnodes.service"])
+            self.assertIsNotNone(src_only_zero["mixed_install_warning"])
+
+            # Diagnostic-only exit-0 stdout must NOT set status="ok" or trigger mixed_install_warning.
+            diag_only = collector.collect_dkms_status(
+                usr_src_root=root / "absent",
+                etc_root=etc_root,
+                which=lambda _name: "/usr/sbin/dkms",
+                run_cmd=lambda cmd, **_k: subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=(
+                        "Warning: deprecated config\n"
+                        "nvdriver: not found\n"
+                        "nvdriver, something went wrong: permission denied\n"
+                        "nvdriver-other/0.1.0: installed\n"
+                    ),
+                    stderr="",
+                ),
+            )
+            self.assertEqual(diag_only["status"], "empty")
+            self.assertEqual(diag_only["entries"], [])
+            self.assertFalse(diag_only["truncated"])
+            self.assertIsNone(diag_only["mixed_install_warning"])
+
+            # Valid DKMS 2.x and 3.x added-only records are retained while warning lines are ignored.
+            for label, stdout, expected_entry in (
+                (
+                    "dkms_2x",
+                    "Warning: note\nnvdriver, 0.4.0, 6.12.0, x86_64: installed\n",
+                    "nvdriver, 0.4.0, 6.12.0, x86_64: installed",
+                ),
+                (
+                    "dkms_3x_added",
+                    "nvdriver/0.4.0: added\n",
+                    "nvdriver/0.4.0: added",
+                ),
+            ):
+                with self.subTest(dkms_format=label):
+                    parsed = collector.collect_dkms_status(
+                        usr_src_root=root / "absent",
+                        etc_root=etc_root,
+                        which=lambda _name: "/usr/sbin/dkms",
+                        run_cmd=lambda cmd, _out=stdout, **_k: subprocess.CompletedProcess(
+                            cmd, 0, stdout=_out, stderr=""
+                        ),
+                    )
+                    self.assertEqual(parsed["status"], "ok")
+                    self.assertEqual(parsed["entries"], [expected_entry])
+                    self.assertIsNotNone(parsed["mixed_install_warning"])
+
     def test_dkms_redaction_and_markdown_rendering(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
