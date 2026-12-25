@@ -463,6 +463,9 @@ class TestSymbolConformance(unittest.TestCase):
                         self.assertTrue(mod.has_modversions_section(ko))
                         with self.assertRaisesRegex(ValueError, "extended module versions"):
                             mod.parse_modversions(ko)
+                with self.subTest(tool="bridge_modversions.read_elf_modversions", sections=sections):
+                    with self.assertRaisesRegex(ValueError, "extended module versions"):
+                        bridge_modversions.read_elf_modversions(ko)
 
     def test_uvm_and_modeset_share_bridge_modversions_helpers(self) -> None:
         for attr in (
@@ -492,6 +495,41 @@ class TestSymbolConformance(unittest.TestCase):
             self.assertEqual(
                 bridge_modversions.read_reference_driver_version(Path(tmpdir) / "missing.mk"), ""
             )
+
+    def test_read_elf_modversions_handles_extended_compact_fixed_and_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ko = Path(tmpdir) / "sample.ko"
+            # Absent modversions sections -> empty dict.
+            subprocess.run(["as", "-o", str(ko)], input=".text\n.globl f\nf:\nret\n", text=True, check=True)
+            self.assertEqual(bridge_modversions.read_elf_modversions(ko), {})
+
+            # Fixed __versions section.
+            fixed = (
+                '.section __versions,"a"\n'
+                ".quad 0x12345678\n"
+                '.ascii "foo_sym"\n'
+                ".zero 49\n"
+            )
+            subprocess.run(["as", "-o", str(ko)], input=fixed, text=True, check=True)
+            self.assertEqual(bridge_modversions.read_elf_modversions(ko), {"foo_sym": "0x12345678"})
+
+            # Compact __versions section.
+            compact = (
+                '.section __versions,"a"\n'
+                ".long 16\n.long 0xdeadbeef\n"
+                '.asciz "bar_sym"\n'
+            )
+            subprocess.run(["as", "-o", str(ko)], input=compact, text=True, check=True)
+            self.assertEqual(bridge_modversions.read_elf_modversions(ko), {"bar_sym": "0xdeadbeef"})
+
+            # Extended sections take precedence over __versions.
+            ext = (
+                '.section __version_ext_crcs,"a"\n.long 0xabcdef01\n'
+                '.section __version_ext_names,"a"\n.asciz "ext_sym"\n'
+                '.section __versions,"a"\n.long 16\n.long 0xdeadbeef\n.asciz "bar_sym"\n'
+            )
+            subprocess.run(["as", "-o", str(ko)], input=ext, text=True, check=True)
+            self.assertEqual(bridge_modversions.read_elf_modversions(ko), {"ext_sym": "0xabcdef01"})
 
 
 if __name__ == "__main__":
