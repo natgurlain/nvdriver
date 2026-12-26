@@ -196,7 +196,9 @@ def load_elf64_symbols(
         st_name, st_info, _st_other, st_shndx, st_value, st_size = struct.unpack_from(
             '<IBBHQQ', raw, sym_off + i * entsize
         )
-        if st_shndx == SHN_XINDEX and ext is not None and i < len(ext):
+        if st_shndx == SHN_XINDEX:
+            if ext is None or i >= len(ext):
+                raise SystemExit(f'ELF symbol {i} uses SHN_XINDEX without a matching SHT_SYMTAB_SHNDX entry')
             st_shndx = ext[i]
         nul = strtab.find(b'\x00', st_name)
         name = strtab[st_name:nul if nul != -1 else len(strtab)].decode('utf-8', errors='replace')
@@ -217,8 +219,8 @@ def load_elf64_pt_load_segments(stream) -> list[tuple[int, int, int]]:
     stream.seek(e_phoff)
     for _ in range(e_phnum):
         ph = stream.read(e_phentsize)
-        if len(ph) < 56:
-            break
+        if len(ph) < e_phentsize:
+            raise SystemExit('kcore program header table is truncated')
         p_type, _p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, _p_memsz, _p_align = struct.unpack_from(
             '<IIQQQQQQ', ph, 0
         )

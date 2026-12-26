@@ -259,6 +259,8 @@ class TableGeneratorsAndLpwrCheckTest(unittest.TestCase):
             reader.load_elf64_symbols(raw, [("", (0, 2, 0, 0, 0, 24, 9, 0, 8, 24))], 0)
         with self.assertRaisesRegex(SystemExit, "exceeds file size"):
             reader.load_elf64_symbols(raw[:-1], sections, 1)
+        with self.assertRaisesRegex(SystemExit, "SHN_XINDEX"):
+            reader.load_elf64_symbols(raw, sections[:3], 1)
 
         # load_elf64_pt_load_segments extracts only PT_LOAD entries.
         ehdr = bytearray(64)
@@ -271,6 +273,8 @@ class TableGeneratorsAndLpwrCheckTest(unittest.TestCase):
         self.assertEqual(segs, [(0xFFFF8000, 0x1000, 0x2000)])
         with self.assertRaisesRegex(SystemExit, "not a valid 64-bit"):
             reader.load_elf64_pt_load_segments(io.BytesIO(b"nope"))
+        with self.assertRaisesRegex(SystemExit, "truncated"):
+            reader.load_elf64_pt_load_segments(io.BytesIO(bytes(ehdr) + ph_note + ph_load[:20]))
 
 
 if __name__ == "__main__":
