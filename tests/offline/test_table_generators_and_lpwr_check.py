@@ -255,6 +255,7 @@ class TableGeneratorsAndLpwrCheckTest(unittest.TestCase):
             (".symtab_shndx", (0, 18, 0, 0, 48 + len(strtab), 8, 1, 0, 4, 4)),
         ]
         syms = reader.load_elf64_symbols(raw, sections, 1)
+        self.assertEqual(syms[0][0], "")
         self.assertEqual(syms[1], ("foo", 7, 0x20, 8, 2))
         with self.assertRaisesRegex(SystemExit, "symbol section index out of range"):
             reader.load_elf64_symbols(raw, sections, 99)
@@ -266,6 +267,14 @@ class TableGeneratorsAndLpwrCheckTest(unittest.TestCase):
             reader.load_elf64_symbols(raw[:-1], sections, 1)
         with self.assertRaisesRegex(SystemExit, "SHN_XINDEX"):
             reader.load_elf64_symbols(raw, sections[:3], 1)
+        bad_off_sym = struct.pack("<IBBHQQ", len(strtab), 2, 0, 1, 0, 0)
+        bad_off_raw = sym0 + bad_off_sym + strtab + struct.pack("<II", 0, 7)
+        with self.assertRaisesRegex(SystemExit, "name offset out of range"):
+            reader.load_elf64_symbols(bad_off_raw, sections, 1)
+        unterm_sections = list(sections)
+        unterm_sections[2] = (".strtab", (0, 3, 0, 0, 48, len(strtab) - 1, 0, 0, 1, 0))
+        with self.assertRaisesRegex(SystemExit, "not NUL-terminated"):
+            reader.load_elf64_symbols(raw, unterm_sections, 1)
 
         # load_elf64_pt_load_segments extracts only PT_LOAD entries.
         ehdr = bytearray(64)
