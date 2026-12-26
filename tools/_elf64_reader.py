@@ -15,7 +15,9 @@ EXPECTED_RM_OBJECT_SHA256 = (
 DEFAULT_ANALYSIS_ROOT = Path('/home/geodd/nvidia-driver/analysis-580.178.04')
 
 PT_LOAD = 1
+SHN_LORESERVE = 0xFF00
 SHN_XINDEX = 0xFFFF
+SHT_STRTAB = 3
 SHT_NOBITS = 8
 SHT_SYMTAB_SHNDX = 18
 STT_OBJECT = 1
@@ -180,11 +182,13 @@ def load_elf64_symbols(
 ) -> list[tuple[str, int, int, int, int]]:
     """Load ELF64 symbols as ``(name, st_shndx, st_value, st_size, st_type)`` with bounds checks.
 
-    Intentionally fails closed with ``SystemExit`` if ``SHT_SYMTAB_SHNDX`` has a
-    bad entry size/alignment, if a symbol uses ``SHN_XINDEX`` without a matching
-    in-range section entry, or if ``st_name`` is outside the linked string table
-    or lacks a NUL terminator, matching ``parse_elf64_sections`` rather than leaving
-    raw ``0xFFFF`` or silent malformed values in the returned tuple.
+    Intentionally fails closed with ``SystemExit`` if the linked string table is not
+    ``SHT_STRTAB``, if ``SHT_SYMTAB_SHNDX`` has a bad entry size/alignment, if an
+    ordinary ``st_shndx`` (< ``SHN_LORESERVE``) is out of range, if a symbol uses
+    ``SHN_XINDEX`` without a matching in-range section entry, or if ``st_name`` is
+    outside the linked string table or lacks a NUL terminator, matching
+    ``parse_elf64_sections`` rather than leaving raw ``0xFFFF`` or silent malformed
+    values in the returned tuple.
     """
     if not (0 <= sym_idx < len(sections)):
         raise SystemExit(f'ELF symbol section index out of range: {sym_idx}')
@@ -197,6 +201,8 @@ def load_elf64_symbols(
     if not (0 <= str_idx < len(sections)):
         raise SystemExit(f'ELF string table section index out of range: {str_idx}')
     str_h = sections[str_idx][1]
+    if str_h[1] != SHT_STRTAB:
+        raise SystemExit(f'ELF linked string table section {str_idx} is not SHT_STRTAB (type {str_h[1]})')
     str_off, str_size = str_h[4], str_h[5]
     if str_off + str_size > len(raw):
         raise SystemExit('ELF string table exceeds file size')
@@ -224,6 +230,8 @@ def load_elf64_symbols(
             st_shndx = ext[i]
             if st_shndx >= len(sections):
                 raise SystemExit(f'ELF symbol {i} resolved SHN_XINDEX section index out of range: {st_shndx}')
+        elif st_shndx < SHN_LORESERVE and st_shndx >= len(sections):
+            raise SystemExit(f'ELF symbol {i} section index out of range: {st_shndx}')
         if st_name >= len(strtab):
             raise SystemExit(f'ELF symbol {i} name offset out of range: {st_name}')
         nul = strtab.find(b'\x00', st_name)

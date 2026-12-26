@@ -286,6 +286,17 @@ class TableGeneratorsAndLpwrCheckTest(unittest.TestCase):
         unterm_sections[2] = (".strtab", (0, 3, 0, 0, 48, len(strtab) - 1, 0, 0, 1, 0))
         with self.assertRaisesRegex(SystemExit, "not NUL-terminated"):
             reader.load_elf64_symbols(raw, unterm_sections, 1)
+        bad_strtab_type = list(sections)
+        bad_strtab_type[2] = (".strtab", (0, 1, 0, 0, 48, len(strtab), 0, 0, 1, 0))
+        with self.assertRaisesRegex(SystemExit, "is not SHT_STRTAB"):
+            reader.load_elf64_symbols(raw, bad_strtab_type, 1)
+        oob_ord_sym = struct.pack("<IBBHQQ", 1, 2, 0, 7, 0, 0)
+        oob_ord_raw = sym0 + oob_ord_sym + strtab + struct.pack("<II", 0, 2)
+        with self.assertRaisesRegex(SystemExit, "section index out of range"):
+            reader.load_elf64_symbols(oob_ord_raw, sections, 1)
+        abs_sym = struct.pack("<IBBHQQ", 1, 2, 0, 0xFFF1, 0x123, 0)
+        abs_raw = sym0 + abs_sym + strtab + struct.pack("<II", 0, 2)
+        self.assertEqual(reader.load_elf64_symbols(abs_raw, sections, 1)[1], ("foo", 0xFFF1, 0x123, 0, 2))
 
         # load_elf64_pt_load_segments extracts only PT_LOAD entries.
         ehdr = bytearray(64)
