@@ -247,7 +247,7 @@ class TableGeneratorsAndLpwrCheckTest(unittest.TestCase):
         strtab = b"\x00foo\x00"
         sym0 = struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0)
         sym1 = struct.pack("<IBBHQQ", 1, 2, 0, 0xFFFF, 0x20, 8)
-        raw = sym0 + sym1 + strtab + struct.pack("<II", 0, 7)
+        raw = sym0 + sym1 + strtab + struct.pack("<II", 0, 2)
         sections = [
             ("", (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)),
             (".symtab", (0, 2, 0, 0, 0, 48, 2, 1, 8, 24)),
@@ -256,7 +256,7 @@ class TableGeneratorsAndLpwrCheckTest(unittest.TestCase):
         ]
         syms = reader.load_elf64_symbols(raw, sections, 1)
         self.assertEqual(syms[0][0], "")
-        self.assertEqual(syms[1], ("foo", 7, 0x20, 8, 2))
+        self.assertEqual(syms[1], ("foo", 2, 0x20, 8, 2))
         with self.assertRaisesRegex(SystemExit, "symbol section index out of range"):
             reader.load_elf64_symbols(raw, sections, 99)
         with self.assertRaisesRegex(SystemExit, "unexpected entry size"):
@@ -267,8 +267,19 @@ class TableGeneratorsAndLpwrCheckTest(unittest.TestCase):
             reader.load_elf64_symbols(raw[:-1], sections, 1)
         with self.assertRaisesRegex(SystemExit, "SHN_XINDEX"):
             reader.load_elf64_symbols(raw, sections[:3], 1)
+        misaligned_shndx = list(sections)
+        misaligned_shndx[3] = (".symtab_shndx", (0, 18, 0, 0, 48 + len(strtab), 6, 1, 0, 4, 4))
+        with self.assertRaisesRegex(SystemExit, "SHT_SYMTAB_SHNDX has unexpected entry size"):
+            reader.load_elf64_symbols(raw, misaligned_shndx, 1)
+        bad_ent_shndx = list(sections)
+        bad_ent_shndx[3] = (".symtab_shndx", (0, 18, 0, 0, 48 + len(strtab), 8, 1, 0, 4, 8))
+        with self.assertRaisesRegex(SystemExit, "SHT_SYMTAB_SHNDX has unexpected entry size"):
+            reader.load_elf64_symbols(raw, bad_ent_shndx, 1)
+        oob_shndx_raw = sym0 + sym1 + strtab + struct.pack("<II", 0, 7)
+        with self.assertRaisesRegex(SystemExit, "resolved SHN_XINDEX section index out of range"):
+            reader.load_elf64_symbols(oob_shndx_raw, sections, 1)
         bad_off_sym = struct.pack("<IBBHQQ", len(strtab), 2, 0, 1, 0, 0)
-        bad_off_raw = sym0 + bad_off_sym + strtab + struct.pack("<II", 0, 7)
+        bad_off_raw = sym0 + bad_off_sym + strtab + struct.pack("<II", 0, 2)
         with self.assertRaisesRegex(SystemExit, "name offset out of range"):
             reader.load_elf64_symbols(bad_off_raw, sections, 1)
         unterm_sections = list(sections)

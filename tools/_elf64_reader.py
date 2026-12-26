@@ -180,10 +180,11 @@ def load_elf64_symbols(
 ) -> list[tuple[str, int, int, int, int]]:
     """Load ELF64 symbols as ``(name, st_shndx, st_value, st_size, st_type)`` with bounds checks.
 
-    Intentionally fails closed with ``SystemExit`` if a symbol uses ``SHN_XINDEX``
-    without a matching ``SHT_SYMTAB_SHNDX`` entry, or if ``st_name`` is outside
-    the linked string table or lacks a NUL terminator, matching ``parse_elf64_sections``
-    rather than leaving raw ``0xFFFF`` or silent malformed names in the returned tuple.
+    Intentionally fails closed with ``SystemExit`` if ``SHT_SYMTAB_SHNDX`` has a
+    bad entry size/alignment, if a symbol uses ``SHN_XINDEX`` without a matching
+    in-range section entry, or if ``st_name`` is outside the linked string table
+    or lacks a NUL terminator, matching ``parse_elf64_sections`` rather than leaving
+    raw ``0xFFFF`` or silent malformed values in the returned tuple.
     """
     if not (0 <= sym_idx < len(sections)):
         raise SystemExit(f'ELF symbol section index out of range: {sym_idx}')
@@ -204,7 +205,9 @@ def load_elf64_symbols(
     ext: tuple[int, ...] | None = None
     for _, sh in sections:
         if sh[1] == SHT_SYMTAB_SHNDX and sh[6] == sym_idx:
-            ext_off, ext_size = sh[4], sh[5]
+            ext_off, ext_size, ext_entsize = sh[4], sh[5], sh[9] or 4
+            if ext_entsize != 4 or ext_size % 4 != 0:
+                raise SystemExit('ELF SHT_SYMTAB_SHNDX has unexpected entry size')
             if ext_off + ext_size > len(raw):
                 raise SystemExit('ELF SHT_SYMTAB_SHNDX exceeds file size')
             ext = struct.unpack_from(f'<{ext_size // 4}I', raw, ext_off)
@@ -219,6 +222,8 @@ def load_elf64_symbols(
             if ext is None or i >= len(ext):
                 raise SystemExit(f'ELF symbol {i} uses SHN_XINDEX without a matching SHT_SYMTAB_SHNDX entry')
             st_shndx = ext[i]
+            if st_shndx >= len(sections):
+                raise SystemExit(f'ELF symbol {i} resolved SHN_XINDEX section index out of range: {st_shndx}')
         if st_name >= len(strtab):
             raise SystemExit(f'ELF symbol {i} name offset out of range: {st_name}')
         nul = strtab.find(b'\x00', st_name)
