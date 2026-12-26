@@ -297,6 +297,47 @@ class TableGeneratorsAndLpwrCheckTest(unittest.TestCase):
         abs_sym = struct.pack("<IBBHQQ", 1, 2, 0, 0xFFF1, 0x123, 0)
         abs_raw = sym0 + abs_sym + strtab + struct.pack("<II", 0, 2)
         self.assertEqual(reader.load_elf64_symbols(abs_raw, sections, 1)[1], ("foo", 0xFFF1, 0x123, 0, 2))
+        bad_symtab_type = list(sections)
+        bad_symtab_type[1] = (".symtab", (0, 1, 0, 0, 0, 48, 2, 1, 8, 24))
+        with self.assertRaisesRegex(SystemExit, "not SHT_SYMTAB/SHT_DYNSYM"):
+            reader.load_elf64_symbols(raw, bad_symtab_type, 1)
+        dynsym_sections = list(sections)
+        dynsym_sections[1] = (".dynsym", (0, 11, 0, 0, 0, 48, 2, 1, 8, 24))
+        self.assertEqual(reader.load_elf64_symbols(raw, dynsym_sections, 1)[1], ("foo", 2, 0x20, 8, 2))
+        for bad_sym_ent in (0, 32):
+            bad_sym_ent_sections = list(sections)
+            bad_sym_ent_sections[1] = (".symtab", (0, 2, 0, 0, 0, 48, 2, 1, 8, bad_sym_ent))
+            with self.assertRaisesRegex(SystemExit, "unexpected entry size"):
+                reader.load_elf64_symbols(raw, bad_sym_ent_sections, 1)
+        zero_ent_shndx = list(sections)
+        zero_ent_shndx[3] = (".symtab_shndx", (0, 18, 0, 0, 48 + len(strtab), 8, 1, 0, 4, 0))
+        with self.assertRaisesRegex(SystemExit, "SHT_SYMTAB_SHNDX has unexpected entry size"):
+            reader.load_elf64_symbols(raw, zero_ent_shndx, 1)
+        short_shndx = list(sections)
+        short_shndx[3] = (".symtab_shndx", (0, 18, 0, 0, 48 + len(strtab), 4, 1, 0, 4, 4))
+        with self.assertRaisesRegex(SystemExit, "does not match symbol table"):
+            reader.load_elf64_symbols(raw, short_shndx, 1)
+        long_shndx_raw = raw + struct.pack("<I", 0)
+        long_shndx = list(sections)
+        long_shndx[3] = (".symtab_shndx", (0, 18, 0, 0, 48 + len(strtab), 12, 1, 0, 4, 4))
+        with self.assertRaisesRegex(SystemExit, "does not match symbol table"):
+            reader.load_elf64_symbols(long_shndx_raw, long_shndx, 1)
+        dup_shndx = list(sections) + [sections[3]]
+        with self.assertRaisesRegex(SystemExit, "duplicate SHT_SYMTAB_SHNDX"):
+            reader.load_elf64_symbols(raw, dup_shndx, 1)
+        zero_shndx_raw = sym0 + sym1 + strtab + struct.pack("<II", 0, 0)
+        with self.assertRaisesRegex(SystemExit, "resolved SHN_XINDEX section index out of range"):
+            reader.load_elf64_symbols(zero_shndx_raw, sections, 1)
+        empty_strtab_sections = list(sections)
+        empty_strtab_sections[2] = (".strtab", (0, 3, 0, 0, 48, 0, 0, 0, 1, 0))
+        empty_name_sym = struct.pack("<IBBHQQ", 0, 2, 0, 1, 0x10, 4)
+        empty_name_raw = sym0 + empty_name_sym + strtab + struct.pack("<II", 0, 0)
+        self.assertEqual(
+            reader.load_elf64_symbols(empty_name_raw, empty_strtab_sections, 1)[1],
+            ("", 1, 0x10, 4, 2),
+        )
+        with self.assertRaisesRegex(SystemExit, "name offset out of range"):
+            reader.load_elf64_symbols(raw, empty_strtab_sections, 1)
 
         # load_elf64_pt_load_segments extracts only PT_LOAD entries.
         ehdr = bytearray(64)
@@ -311,6 +352,35 @@ class TableGeneratorsAndLpwrCheckTest(unittest.TestCase):
             reader.load_elf64_pt_load_segments(io.BytesIO(b"nope"))
         with self.assertRaisesRegex(SystemExit, "truncated"):
             reader.load_elf64_pt_load_segments(io.BytesIO(bytes(ehdr) + ph_note + ph_load[:20]))
+        bad_phoff_ehdr = bytearray(ehdr)
+        struct.pack_into("<Q", bad_phoff_ehdr, 32, 32)
+        with self.assertRaisesRegex(SystemExit, "malformed"):
+            reader.load_elf64_pt_load_segments(io.BytesIO(bytes(bad_phoff_ehdr) + ph_note + ph_load))
+        ovf_phoff_ehdr = bytearray(ehdr)
+        struct.pack_into("<Q", ovf_phoff_ehdr, 32, 0xFFFFFFFFFFFFFFFF)
+        with self.assertRaisesRegex(SystemExit, "program header offset is invalid"):
+            reader.load_elf64_pt_load_segments(io.BytesIO(bytes(ovf_phoff_ehdr)))
+        pn_xnum_ehdr = bytearray(ehdr)
+        sh_off = 64 + 112
+        struct.pack_into("<Q", pn_xnum_ehdr, 40, sh_off)
+        struct.pack_into("<HHH", pn_xnum_ehdr, 54, 56, reader.PN_XNUM, 64)
+        sh0 = struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 2, 0, 0)
+        self.assertEqual(
+            reader.load_elf64_pt_load_segments(io.BytesIO(bytes(pn_xnum_ehdr) + ph_note + ph_load + sh0)),
+            [(0xFFFF8000, 0x1000, 0x2000)],
+        )
+        bad_pn_xnum_ehdr = bytearray(pn_xnum_ehdr)
+        struct.pack_into("<Q", bad_pn_xnum_ehdr, 40, 0)
+        with self.assertRaisesRegex(SystemExit, "PN_XNUM"):
+            reader.load_elf64_pt_load_segments(io.BytesIO(bytes(bad_pn_xnum_ehdr)))
+        bad_sz_load = struct.pack("<IIQQQQQQ", reader.PT_LOAD, 5, 0x1000, 0xFFFF8000, 0, 0x3000, 0x2000, 0x1000)
+        with self.assertRaisesRegex(SystemExit, "p_filesz.*> p_memsz"):
+            reader.load_elf64_pt_load_segments(io.BytesIO(bytes(ehdr) + ph_note + bad_sz_load))
+        ovf_seg_load = struct.pack(
+            "<IIQQQQQQ", reader.PT_LOAD, 5, 0x1000, 0xFFFFFFFFFFFFF000, 0, 0x2000, 0x2000, 0x1000
+        )
+        with self.assertRaisesRegex(SystemExit, "overflows 64-bit"):
+            reader.load_elf64_pt_load_segments(io.BytesIO(bytes(ehdr) + ph_note + ovf_seg_load))
 
 
 if __name__ == "__main__":

@@ -14,11 +14,14 @@ EXPECTED_RM_OBJECT_SHA256 = (
 )
 DEFAULT_ANALYSIS_ROOT = Path('/home/geodd/nvidia-driver/analysis-580.178.04')
 
+PN_XNUM = 0xFFFF
 PT_LOAD = 1
 SHN_LORESERVE = 0xFF00
 SHN_XINDEX = 0xFFFF
+SHT_SYMTAB = 2
 SHT_STRTAB = 3
 SHT_NOBITS = 8
+SHT_DYNSYM = 11
 SHT_SYMTAB_SHNDX = 18
 STT_OBJECT = 1
 STT_FUNC = 2
@@ -182,21 +185,25 @@ def load_elf64_symbols(
 ) -> list[tuple[str, int, int, int, int]]:
     """Load ELF64 symbols as ``(name, st_shndx, st_value, st_size, st_type)`` with bounds checks.
 
-    Intentionally fails closed with ``SystemExit`` if the linked string table is not
-    ``SHT_STRTAB``, if ``SHT_SYMTAB_SHNDX`` has a bad entry size/alignment, if an
-    ordinary ``st_shndx`` (< ``SHN_LORESERVE``) is out of range, if a symbol uses
-    ``SHN_XINDEX`` without a matching in-range section entry, or if ``st_name`` is
-    outside the linked string table or lacks a NUL terminator, matching
-    ``parse_elf64_sections`` rather than leaving raw ``0xFFFF`` or silent malformed
-    values in the returned tuple.
+    Intentionally fails closed with ``SystemExit`` if ``sym_idx`` is not
+    ``SHT_SYMTAB``/``SHT_DYNSYM``, if its ``sh_entsize`` is not 24, if the linked
+    string table is not ``SHT_STRTAB``, if ``SHT_SYMTAB_SHNDX`` is duplicated, has
+    ``sh_entsize != 4``, or does not match the symbol count, if an ordinary
+    ``st_shndx`` (< ``SHN_LORESERVE``) is out of range, if a symbol uses
+    ``SHN_XINDEX`` without a valid non-zero in-range section entry, or if a
+    non-zero ``st_name`` is outside the linked string table or lacks a NUL
+    terminator (per ELF gABI, ``st_name == 0`` always yields ``""``, even when
+    the string table is empty).
     """
     if not (0 <= sym_idx < len(sections)):
         raise SystemExit(f'ELF symbol section index out of range: {sym_idx}')
     _, sym_h = sections[sym_idx]
-    sym_off, sym_size, str_idx, entsize = sym_h[4], sym_h[5], sym_h[6], sym_h[9] or 24
-    if entsize < 24 or sym_size % entsize != 0:
+    if sym_h[1] not in (SHT_SYMTAB, SHT_DYNSYM):
+        raise SystemExit(f'ELF symbol table section {sym_idx} is not SHT_SYMTAB/SHT_DYNSYM (type {sym_h[1]})')
+    sym_off, sym_size, str_idx, entsize = sym_h[4], sym_h[5], sym_h[6], sym_h[9]
+    if entsize != 24 or sym_size < 0 or sym_size % 24 != 0:
         raise SystemExit('ELF .symtab has unexpected entry size')
-    if sym_off + sym_size > len(raw):
+    if sym_off < 0 or sym_off + sym_size > len(raw):
         raise SystemExit('ELF .symtab exceeds file size')
     if not (0 <= str_idx < len(sections)):
         raise SystemExit(f'ELF string table section index out of range: {str_idx}')
@@ -204,40 +211,49 @@ def load_elf64_symbols(
     if str_h[1] != SHT_STRTAB:
         raise SystemExit(f'ELF linked string table section {str_idx} is not SHT_STRTAB (type {str_h[1]})')
     str_off, str_size = str_h[4], str_h[5]
-    if str_off + str_size > len(raw):
+    if str_off < 0 or str_size < 0 or str_off + str_size > len(raw):
         raise SystemExit('ELF string table exceeds file size')
     strtab = raw[str_off:str_off + str_size]
 
+    sym_count = sym_size // 24
     ext: tuple[int, ...] | None = None
     for _, sh in sections:
         if sh[1] == SHT_SYMTAB_SHNDX and sh[6] == sym_idx:
-            ext_off, ext_size, ext_entsize = sh[4], sh[5], sh[9] or 4
-            if ext_entsize != 4 or ext_size % 4 != 0:
+            if ext is not None:
+                raise SystemExit(f'ELF has duplicate SHT_SYMTAB_SHNDX sections for symbol table {sym_idx}')
+            ext_off, ext_size, ext_entsize = sh[4], sh[5], sh[9]
+            if ext_entsize != 4 or ext_size < 0 or ext_size % 4 != 0:
                 raise SystemExit('ELF SHT_SYMTAB_SHNDX has unexpected entry size')
-            if ext_off + ext_size > len(raw):
+            if ext_off < 0 or ext_off + ext_size > len(raw):
                 raise SystemExit('ELF SHT_SYMTAB_SHNDX exceeds file size')
-            ext = struct.unpack_from(f'<{ext_size // 4}I', raw, ext_off)
-            break
+            if ext_size // 4 != sym_count:
+                raise SystemExit(
+                    f'ELF SHT_SYMTAB_SHNDX entry count ({ext_size // 4}) does not match symbol table ({sym_count})'
+                )
+            ext = struct.unpack_from(f'<{sym_count}I', raw, ext_off)
 
     syms: list[tuple[str, int, int, int, int]] = []
-    for i in range(sym_size // entsize):
+    for i in range(sym_count):
         st_name, st_info, _st_other, st_shndx, st_value, st_size = struct.unpack_from(
-            '<IBBHQQ', raw, sym_off + i * entsize
+            '<IBBHQQ', raw, sym_off + i * 24
         )
         if st_shndx == SHN_XINDEX:
-            if ext is None or i >= len(ext):
+            if ext is None:
                 raise SystemExit(f'ELF symbol {i} uses SHN_XINDEX without a matching SHT_SYMTAB_SHNDX entry')
             st_shndx = ext[i]
-            if st_shndx >= len(sections):
+            if st_shndx == 0 or st_shndx >= len(sections):
                 raise SystemExit(f'ELF symbol {i} resolved SHN_XINDEX section index out of range: {st_shndx}')
         elif st_shndx < SHN_LORESERVE and st_shndx >= len(sections):
             raise SystemExit(f'ELF symbol {i} section index out of range: {st_shndx}')
-        if st_name >= len(strtab):
-            raise SystemExit(f'ELF symbol {i} name offset out of range: {st_name}')
-        nul = strtab.find(b'\x00', st_name)
-        if nul == -1:
-            raise SystemExit(f'ELF symbol {i} name is not NUL-terminated')
-        name = strtab[st_name:nul].decode('utf-8', errors='replace')
+        if st_name == 0:
+            name = ''
+        else:
+            if st_name >= len(strtab):
+                raise SystemExit(f'ELF symbol {i} name offset out of range: {st_name}')
+            nul = strtab.find(b'\x00', st_name)
+            if nul == -1:
+                raise SystemExit(f'ELF symbol {i} name is not NUL-terminated')
+            name = strtab[st_name:nul].decode('utf-8', errors='replace')
         syms.append((name, st_shndx, st_value, st_size, st_info & 0xF))
     return syms
 
@@ -245,26 +261,50 @@ def load_elf64_symbols(
 def load_elf64_pt_load_segments(stream) -> list[tuple[int, int, int]]:
     """Read PT_LOAD ``(p_vaddr, p_offset, p_filesz)`` tuples from an ELF64 stream.
 
-    Intentionally fails closed with ``SystemExit`` on a truncated program-header entry
-    rather than silently returning partial segments read before EOF.
+    Intentionally fails closed with ``SystemExit`` on invalid program/section header
+    offsets, ``PN_XNUM`` without a valid section header 0, truncated program-header
+    entries, ``p_filesz > p_memsz``, or 64-bit segment range overflow rather than
+    silently returning partial or malformed segments.
     """
     ehdr = stream.read(64)
     if len(ehdr) < 64 or ehdr[:4] != b'\x7fELF' or ehdr[4] != 2 or ehdr[5] != 1:
         raise SystemExit('kcore is not a valid 64-bit little-endian ELF file')
-    e_phoff, = struct.unpack_from('<Q', ehdr, 32)
-    e_phentsize, e_phnum = struct.unpack_from('<HH', ehdr, 54)
-    if e_phoff == 0 or e_phentsize < 56 or e_phnum == 0:
+    e_phoff, e_shoff = struct.unpack_from('<QQ', ehdr, 32)
+    e_phentsize, e_phnum, e_shentsize = struct.unpack_from('<HHH', ehdr, 54)
+    if e_phoff == 0 or e_phnum == 0:
         raise SystemExit('kcore has no program headers')
+    if e_phoff < 64 or e_phentsize < 56:
+        raise SystemExit('kcore program header table is malformed')
+    if e_phnum == PN_XNUM:
+        if e_shoff < 64 or e_shentsize < 64:
+            raise SystemExit('kcore uses PN_XNUM without a valid section header 0')
+        try:
+            stream.seek(e_shoff)
+        except (OverflowError, OSError) as exc:
+            raise SystemExit(f'kcore section header offset is invalid: {e_shoff}') from exc
+        sh0_raw = stream.read(64)
+        if len(sh0_raw) < 64:
+            raise SystemExit('kcore section header 0 is truncated')
+        e_phnum = struct.unpack_from('<IIQQQQIIQQ', sh0_raw, 0)[7]
+        if e_phnum == 0:
+            raise SystemExit('kcore has no program headers')
     segments: list[tuple[int, int, int]] = []
-    stream.seek(e_phoff)
+    try:
+        stream.seek(e_phoff)
+    except (OverflowError, OSError) as exc:
+        raise SystemExit(f'kcore program header offset is invalid: {e_phoff}') from exc
     for _ in range(e_phnum):
         ph = stream.read(e_phentsize)
         if len(ph) < e_phentsize:
             raise SystemExit('kcore program header table is truncated')
-        p_type, _p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, _p_memsz, _p_align = struct.unpack_from(
+        p_type, _p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz, _p_align = struct.unpack_from(
             '<IIQQQQQQ', ph, 0
         )
         if p_type == PT_LOAD:
+            if p_filesz > p_memsz:
+                raise SystemExit(f'kcore PT_LOAD segment has p_filesz ({p_filesz}) > p_memsz ({p_memsz})')
+            if p_vaddr + p_filesz > (1 << 64) or p_offset + p_filesz > (1 << 64):
+                raise SystemExit('kcore PT_LOAD segment range overflows 64-bit address space')
             segments.append((p_vaddr, p_offset, p_filesz))
     return segments
 
