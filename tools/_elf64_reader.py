@@ -6,6 +6,7 @@ requiring optional third-party `pyelftools`.
 import hashlib
 import os
 from pathlib import Path
+import platform
 import struct
 
 EXPECTED_RM_OBJECT_SHA256 = (
@@ -13,6 +14,7 @@ EXPECTED_RM_OBJECT_SHA256 = (
 )
 DEFAULT_ANALYSIS_ROOT = Path('/home/geodd/nvidia-driver/analysis-580.178.04')
 
+PT_LOAD = 1
 SHN_XINDEX = 0xFFFF
 SHT_NOBITS = 8
 SHT_SYMTAB_SHNDX = 18
@@ -23,11 +25,16 @@ STT_FUNC = 2
 def find_rm_object(
     explicit: Path | None = None,
     *,
+    strict_explicit: bool = False,
     strict_env: bool = False,
     analysis_root: Path | None = None,
 ) -> Path:
     candidates: list[Path] = []
     if explicit is not None:
+        if strict_explicit:
+            if explicit.is_file():
+                return explicit
+            raise SystemExit(f'Explicit --rm-object not found: {explicit}')
         if strict_env and explicit.is_file():
             return explicit
         candidates.append(explicit)
@@ -57,6 +64,40 @@ def find_rm_object(
         'Cannot find 580.178.04 nv-kernel.o_binary. '
         'Set NV_RS_RM_OBJECT, NV_RS_KERNEL_SRC, or NV_RS_ANALYSIS_ROOT.'
     )
+
+
+def find_nvidia_ko(
+    explicit: Path | None = None,
+    *,
+    strict_explicit: bool = True,
+    strict_env: bool = False,
+) -> Path:
+    candidates: list[Path] = []
+    if explicit is not None:
+        if strict_explicit:
+            if explicit.is_file():
+                return explicit
+            raise SystemExit(f'Explicit --nvidia-ko not found: {explicit}')
+        if strict_env and explicit.is_file():
+            return explicit
+        candidates.append(explicit)
+    env_ko = os.environ.get('NV_RS_NVIDIA_KO')
+    if env_ko:
+        env_path = Path(env_ko)
+        if strict_env:
+            if env_path.is_file():
+                return env_path
+            raise SystemExit(f'NV_RS_NVIDIA_KO not found: {env_path}')
+        candidates.append(env_path)
+    release = platform.release()
+    candidates.extend([
+        Path(f'/lib/modules/{release}/updates/dkms/nvidia.ko'),
+        Path('/lib/modules/5.15.0-202-generic/updates/dkms/nvidia.ko'),
+    ])
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise SystemExit('Cannot find installed nvidia.ko; set NV_RS_NVIDIA_KO or pass --nvidia-ko')
 
 
 def sha256_file(path: Path) -> str:
@@ -117,6 +158,73 @@ def parse_elf64_sections(
         sections.append((name, hdr))
         by_name[name] = idx
     return sections, by_name
+
+
+def load_elf64_symbols(
+    raw: bytes,
+    sections: list[tuple[str, tuple[int, ...]]],
+    sym_idx: int,
+) -> list[tuple[str, int, int, int, int]]:
+    """Load ELF64 symbols as ``(name, st_shndx, st_value, st_size, st_type)`` with bounds checks."""
+    if not (0 <= sym_idx < len(sections)):
+        raise SystemExit(f'ELF symbol section index out of range: {sym_idx}')
+    _, sym_h = sections[sym_idx]
+    sym_off, sym_size, str_idx, entsize = sym_h[4], sym_h[5], sym_h[6], sym_h[9] or 24
+    if entsize < 24 or sym_size % entsize != 0:
+        raise SystemExit('ELF .symtab has unexpected entry size')
+    if sym_off + sym_size > len(raw):
+        raise SystemExit('ELF .symtab exceeds file size')
+    if not (0 <= str_idx < len(sections)):
+        raise SystemExit(f'ELF string table section index out of range: {str_idx}')
+    str_h = sections[str_idx][1]
+    str_off, str_size = str_h[4], str_h[5]
+    if str_off + str_size > len(raw):
+        raise SystemExit('ELF string table exceeds file size')
+    strtab = raw[str_off:str_off + str_size]
+
+    ext: tuple[int, ...] | None = None
+    for _, sh in sections:
+        if sh[1] == SHT_SYMTAB_SHNDX and sh[6] == sym_idx:
+            ext_off, ext_size = sh[4], sh[5]
+            if ext_off + ext_size > len(raw):
+                raise SystemExit('ELF SHT_SYMTAB_SHNDX exceeds file size')
+            ext = struct.unpack_from(f'<{ext_size // 4}I', raw, ext_off)
+            break
+
+    syms: list[tuple[str, int, int, int, int]] = []
+    for i in range(sym_size // entsize):
+        st_name, st_info, _st_other, st_shndx, st_value, st_size = struct.unpack_from(
+            '<IBBHQQ', raw, sym_off + i * entsize
+        )
+        if st_shndx == SHN_XINDEX and ext is not None and i < len(ext):
+            st_shndx = ext[i]
+        nul = strtab.find(b'\x00', st_name)
+        name = strtab[st_name:nul if nul != -1 else len(strtab)].decode('utf-8', errors='replace')
+        syms.append((name, st_shndx, st_value, st_size, st_info & 0xF))
+    return syms
+
+
+def load_elf64_pt_load_segments(stream) -> list[tuple[int, int, int]]:
+    """Read PT_LOAD ``(p_vaddr, p_offset, p_filesz)`` tuples from an ELF64 stream."""
+    ehdr = stream.read(64)
+    if len(ehdr) < 64 or ehdr[:4] != b'\x7fELF' or ehdr[4] != 2 or ehdr[5] != 1:
+        raise SystemExit('kcore is not a valid 64-bit little-endian ELF file')
+    e_phoff, = struct.unpack_from('<Q', ehdr, 32)
+    e_phentsize, e_phnum = struct.unpack_from('<HH', ehdr, 54)
+    if e_phoff == 0 or e_phentsize < 56 or e_phnum == 0:
+        raise SystemExit('kcore has no program headers')
+    segments: list[tuple[int, int, int]] = []
+    stream.seek(e_phoff)
+    for _ in range(e_phnum):
+        ph = stream.read(e_phentsize)
+        if len(ph) < 56:
+            break
+        p_type, _p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, _p_memsz, _p_align = struct.unpack_from(
+            '<IIQQQQQQ', ph, 0
+        )
+        if p_type == PT_LOAD:
+            segments.append((p_vaddr, p_offset, p_filesz))
+    return segments
 
 
 class Elf64Relocatable:

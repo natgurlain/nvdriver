@@ -212,6 +212,66 @@ class TableGeneratorsAndLpwrCheckTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "exceeds file size"):
             reader.parse_elf64_sections(bytes(ehdr) + shstr + sh0)
 
+    def test_elf64_reader_find_nvidia_ko_strict_explicit_symbols_and_pt_load(self):
+        import io
+        import struct
+        import sys
+
+        with mock.patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]):
+            import _elf64_reader as reader
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            missing = t / "missing.ko"
+            present = t / "nvidia.ko"
+            present.write_bytes(b"ok")
+            with mock.patch.dict(os.environ, {"NV_RS_NVIDIA_KO": str(missing)}, clear=True):
+                with self.assertRaisesRegex(SystemExit, "Explicit --nvidia-ko not found"):
+                    reader.find_nvidia_ko(missing, strict_explicit=True, strict_env=False)
+                with self.assertRaisesRegex(SystemExit, "NV_RS_NVIDIA_KO not found"):
+                    reader.find_nvidia_ko(None, strict_explicit=True, strict_env=True)
+                self.assertEqual(
+                    reader.find_nvidia_ko(present, strict_explicit=False, strict_env=True),
+                    present,
+                )
+            with mock.patch.dict(os.environ, {"NV_RS_RM_OBJECT": str(present)}, clear=True):
+                with self.assertRaisesRegex(SystemExit, "Explicit --rm-object not found"):
+                    reader.find_rm_object(missing, strict_explicit=True, strict_env=True)
+
+        # load_elf64_symbols bounds checks and normal symbol + SHN_XINDEX parsing.
+        strtab = b"\x00foo\x00"
+        sym0 = struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0)
+        sym1 = struct.pack("<IBBHQQ", 1, 2, 0, 0xFFFF, 0x20, 8)
+        raw = sym0 + sym1 + strtab + struct.pack("<II", 0, 7)
+        sections = [
+            ("", (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (".symtab", (0, 2, 0, 0, 0, 48, 2, 1, 8, 24)),
+            (".strtab", (0, 3, 0, 0, 48, len(strtab), 0, 0, 1, 0)),
+            (".symtab_shndx", (0, 18, 0, 0, 48 + len(strtab), 8, 1, 0, 4, 4)),
+        ]
+        syms = reader.load_elf64_symbols(raw, sections, 1)
+        self.assertEqual(syms[1], ("foo", 7, 0x20, 8, 2))
+        with self.assertRaisesRegex(SystemExit, "symbol section index out of range"):
+            reader.load_elf64_symbols(raw, sections, 99)
+        with self.assertRaisesRegex(SystemExit, "unexpected entry size"):
+            reader.load_elf64_symbols(raw, [("", (0, 2, 0, 0, 0, 10, 2, 0, 8, 24))], 0)
+        with self.assertRaisesRegex(SystemExit, "string table section index out of range"):
+            reader.load_elf64_symbols(raw, [("", (0, 2, 0, 0, 0, 24, 9, 0, 8, 24))], 0)
+        with self.assertRaisesRegex(SystemExit, "exceeds file size"):
+            reader.load_elf64_symbols(raw[:-1], sections, 1)
+
+        # load_elf64_pt_load_segments extracts only PT_LOAD entries.
+        ehdr = bytearray(64)
+        ehdr[0:16] = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+        struct.pack_into("<Q", ehdr, 32, 64)
+        struct.pack_into("<HH", ehdr, 54, 56, 2)
+        ph_note = struct.pack("<IIQQQQQQ", 4, 0, 0, 0, 0, 0, 0, 0)
+        ph_load = struct.pack("<IIQQQQQQ", reader.PT_LOAD, 5, 0x1000, 0xFFFF8000, 0, 0x2000, 0x2000, 0x1000)
+        segs = reader.load_elf64_pt_load_segments(io.BytesIO(bytes(ehdr) + ph_note + ph_load))
+        self.assertEqual(segs, [(0xFFFF8000, 0x1000, 0x2000)])
+        with self.assertRaisesRegex(SystemExit, "not a valid 64-bit"):
+            reader.load_elf64_pt_load_segments(io.BytesIO(b"nope"))
+
 
 if __name__ == "__main__":
     unittest.main()
