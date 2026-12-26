@@ -22,6 +22,35 @@ STT_OBJECT = 1
 STT_FUNC = 2
 
 
+def _seed_candidates(
+    explicit: Path | None,
+    *,
+    explicit_flag: str,
+    strict_explicit: bool,
+    env_var: str,
+    strict_env: bool,
+) -> tuple[Path | None, list[Path]]:
+    """Apply shared explicit/env path resolution policy before appending fallback candidates."""
+    candidates: list[Path] = []
+    if explicit is not None:
+        if strict_explicit:
+            if explicit.is_file():
+                return explicit, candidates
+            raise SystemExit(f'Explicit {explicit_flag} not found: {explicit}')
+        if strict_env and explicit.is_file():
+            return explicit, candidates
+        candidates.append(explicit)
+    env_val = os.environ.get(env_var)
+    if env_val:
+        env_path = Path(env_val)
+        if strict_env:
+            if env_path.is_file():
+                return env_path, candidates
+            raise SystemExit(f'{env_var} not found: {env_path}')
+        candidates.append(env_path)
+    return None, candidates
+
+
 def find_rm_object(
     explicit: Path | None = None,
     *,
@@ -29,23 +58,15 @@ def find_rm_object(
     strict_env: bool = False,
     analysis_root: Path | None = None,
 ) -> Path:
-    candidates: list[Path] = []
-    if explicit is not None:
-        if strict_explicit:
-            if explicit.is_file():
-                return explicit
-            raise SystemExit(f'Explicit --rm-object not found: {explicit}')
-        if strict_env and explicit.is_file():
-            return explicit
-        candidates.append(explicit)
-    env_obj = os.environ.get('NV_RS_RM_OBJECT')
-    if env_obj:
-        env_path = Path(env_obj)
-        if strict_env:
-            if env_path.is_file():
-                return env_path
-            raise SystemExit(f'NV_RS_RM_OBJECT not found: {env_path}')
-        candidates.append(env_path)
+    resolved, candidates = _seed_candidates(
+        explicit,
+        explicit_flag='--rm-object',
+        strict_explicit=strict_explicit,
+        env_var='NV_RS_RM_OBJECT',
+        strict_env=strict_env,
+    )
+    if resolved is not None:
+        return resolved
     env_ksrc = os.environ.get('NV_RS_KERNEL_SRC')
     if env_ksrc:
         base = Path(env_ksrc)
@@ -72,23 +93,15 @@ def find_nvidia_ko(
     strict_explicit: bool = True,
     strict_env: bool = False,
 ) -> Path:
-    candidates: list[Path] = []
-    if explicit is not None:
-        if strict_explicit:
-            if explicit.is_file():
-                return explicit
-            raise SystemExit(f'Explicit --nvidia-ko not found: {explicit}')
-        if strict_env and explicit.is_file():
-            return explicit
-        candidates.append(explicit)
-    env_ko = os.environ.get('NV_RS_NVIDIA_KO')
-    if env_ko:
-        env_path = Path(env_ko)
-        if strict_env:
-            if env_path.is_file():
-                return env_path
-            raise SystemExit(f'NV_RS_NVIDIA_KO not found: {env_path}')
-        candidates.append(env_path)
+    resolved, candidates = _seed_candidates(
+        explicit,
+        explicit_flag='--nvidia-ko',
+        strict_explicit=strict_explicit,
+        env_var='NV_RS_NVIDIA_KO',
+        strict_env=strict_env,
+    )
+    if resolved is not None:
+        return resolved
     release = platform.release()
     candidates.extend([
         Path(f'/lib/modules/{release}/updates/dkms/nvidia.ko'),
@@ -165,7 +178,12 @@ def load_elf64_symbols(
     sections: list[tuple[str, tuple[int, ...]]],
     sym_idx: int,
 ) -> list[tuple[str, int, int, int, int]]:
-    """Load ELF64 symbols as ``(name, st_shndx, st_value, st_size, st_type)`` with bounds checks."""
+    """Load ELF64 symbols as ``(name, st_shndx, st_value, st_size, st_type)`` with bounds checks.
+
+    Intentionally fails closed with ``SystemExit`` if a symbol uses ``SHN_XINDEX``
+    without a matching ``SHT_SYMTAB_SHNDX`` entry, matching ``parse_elf64_sections``
+    rather than leaving the raw ``0xFFFF`` sentinel in the returned tuple.
+    """
     if not (0 <= sym_idx < len(sections)):
         raise SystemExit(f'ELF symbol section index out of range: {sym_idx}')
     _, sym_h = sections[sym_idx]
@@ -207,7 +225,11 @@ def load_elf64_symbols(
 
 
 def load_elf64_pt_load_segments(stream) -> list[tuple[int, int, int]]:
-    """Read PT_LOAD ``(p_vaddr, p_offset, p_filesz)`` tuples from an ELF64 stream."""
+    """Read PT_LOAD ``(p_vaddr, p_offset, p_filesz)`` tuples from an ELF64 stream.
+
+    Intentionally fails closed with ``SystemExit`` on a truncated program-header entry
+    rather than silently returning partial segments read before EOF.
+    """
     ehdr = stream.read(64)
     if len(ehdr) < 64 or ehdr[:4] != b'\x7fELF' or ehdr[4] != 2 or ehdr[5] != 1:
         raise SystemExit('kcore is not a valid 64-bit little-endian ELF file')

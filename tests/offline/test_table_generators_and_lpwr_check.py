@@ -234,6 +234,11 @@ class TableGeneratorsAndLpwrCheckTest(unittest.TestCase):
                     reader.find_nvidia_ko(present, strict_explicit=False, strict_env=True),
                     present,
                 )
+            with mock.patch.dict(os.environ, {"NV_RS_NVIDIA_KO": str(present)}, clear=True):
+                self.assertEqual(
+                    reader.find_nvidia_ko(missing, strict_explicit=False, strict_env=False),
+                    present,
+                )
             with mock.patch.dict(os.environ, {"NV_RS_RM_OBJECT": str(present)}, clear=True):
                 with self.assertRaisesRegex(SystemExit, "Explicit --rm-object not found"):
                     reader.find_rm_object(missing, strict_explicit=True, strict_env=True)
