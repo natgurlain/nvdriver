@@ -3,6 +3,7 @@
 import os
 import re
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -338,7 +339,7 @@ class GuestModuleBuildTests(unittest.TestCase):
                 'exit 0\n',
             )
             py_args = scratch / "python3_args.log"
-            write_stub("python3", f'if [ "$1" = -c ]; then exec "{sys.executable}" "$@"; fi\necho "$*" >> "{py_args}"\nexit 0\n')
+            write_stub("python3", f'if [ "$1" = -c ]; then exec {shlex.quote(sys.executable)} "$@"; fi\necho "$*" >> "{py_args}"\nexit 0\n')
             for tool in ("ar", "nm", "llvm-ar-stub"):
                 write_stub(tool, f'if [ "${{1:-}}" = "--version" ]; then echo "{tool} (stub) 1.0"; fi\nexit 0\n')
             # Like llvm-nm: the first line is the same for every release, the version follows it.
