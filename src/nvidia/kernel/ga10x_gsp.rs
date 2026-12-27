@@ -8251,7 +8251,7 @@ pub(crate) fn boot(
         error(pci, b"boot failed\0", e as u64, 0, 0, 0);
         let launch_reached = g.launch_reached;
         #[cfg(not(test))]
-        let _node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
+        let _node_guard = crate::gsp_quarantine::NodeLockGuard::acquire();
         let fini = g.fini();
         let dma_leaked = !fini.dma_closed;
         let retained = (dma_leaked && !g.abandon_dma_pci()).then_some(h);

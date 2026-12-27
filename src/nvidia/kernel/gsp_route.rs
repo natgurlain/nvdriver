@@ -17187,7 +17187,7 @@ mod tests {
 
     #[test]
     fn route_caches_key_isolate_and_purge_per_gpu() {
-        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let _qguard = crate::gsp_quarantine::test_quarantine_lock();
         purge_route_caches_gpu(0xb00);
         purge_route_caches_gpu(0xc00);
 
@@ -17252,7 +17252,7 @@ mod tests {
 
     #[test]
     fn cuda_limit_reconcile_distinguishes_rejected_vs_ambiguous() {
-        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let _qguard = crate::gsp_quarantine::test_quarantine_lock();
         let gpu = 0xd00;
         let owner = 0x7777;
         let client = 0xc1d0_0001;
@@ -17298,7 +17298,7 @@ mod tests {
 
     #[test]
     fn cuda_limit_teardown_disables_active_and_desynced_devices_once() {
-        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let _qguard = crate::gsp_quarantine::test_quarantine_lock();
         let gpu = 0xd01;
         let other_gpu = 0xd02;
         let owner = 0x7778;
@@ -22449,8 +22449,9 @@ mod tests {
     #[test]
     fn a_quarantined_gpu_keeps_the_mappings_whose_unmap_was_not_confirmed() {
         use crate::gsp_bringup::{
-            mark_native_quarantine_for_test, reset_native_quarantine_for_test, test_quarantine_lock,
+            mark_native_quarantine_for_test, reset_native_quarantine_for_test,
         };
+        use crate::gsp_quarantine::test_quarantine_lock;
         let _guard = test_quarantine_lock();
         let (gpu, other) = (0xd31, 0xd32);
         for (space_pdb, space_id) in [(0x10_0000, 5), (0, 0)] {
@@ -23381,7 +23382,7 @@ mod tests {
     fn purge_deferred_kcbs_scoped_preserves_unauthorized_gpu_overflow() {
         use nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX;
 
-        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let _qguard = crate::gsp_quarantine::test_quarantine_lock();
         let gpu_a = 0x51a0u32;
         let gpu_b = 0x51b0u32;
         let client = 0xc1d0_5100u32;

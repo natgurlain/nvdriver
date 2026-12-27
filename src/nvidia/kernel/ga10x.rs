@@ -6637,7 +6637,7 @@ pub extern "C" fn nv_rs_ga10x_sleep_quiesce(gpu_id: u32) -> bool {
         let mut now = begin;
         while now - begin < TRY_NS {
             {
-                let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+                let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
                 let Some(g) = get(gpu_id) else {
                     break;
                 };
@@ -6757,7 +6757,7 @@ fn run_sleep_restore(gpu_id: u32, wake_fn: impl FnOnce(&mut Ga10xGpu) -> i32) ->
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_sleep_save(gpu_id: u32, hibernate: bool) -> i32 {
-    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     run_sleep_save(gpu_id, |g| crate::ga10x_scrub::sleep_copy::sleep(g, hibernate))
 }
 
@@ -6766,7 +6766,7 @@ pub extern "C" fn nv_rs_ga10x_sleep_save(gpu_id: u32, hibernate: bool) -> i32 {
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_sleep_restore(gpu_id: u32, powered: bool) -> i32 {
-    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     run_sleep_restore(gpu_id, |g| crate::ga10x_scrub::sleep_copy::wake(g, powered))
 }
 
@@ -6775,7 +6775,7 @@ pub extern "C" fn nv_rs_ga10x_sleep_restore(gpu_id: u32, powered: bool) -> i32 {
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_sleep_end(gpu_id: u32) -> bool {
-    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     if let Some(g) = get(gpu_id) {
         g.sleep_ready = false;
         if g.user_channels_off {
@@ -6792,7 +6792,7 @@ pub extern "C" fn nv_rs_ga10x_sleep_end(gpu_id: u32) -> bool {
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_sleep_discard(gpu_id: u32) {
-    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     crate::ga10x_scrub::sleep_copy::discard(gpu_id);
 }
 
@@ -6809,7 +6809,7 @@ pub extern "C" fn nv_rs_ga10x_asleep(gpu_id: u32) -> bool {
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_sleep_supported(gpu_id: u32) -> bool {
-    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     // SAFETY: `gsp` is live while the slot is published, which the lock keeps so.
     get(gpu_id).is_some_and(|g| !g.gsp.is_null() && unsafe { (*g.gsp).sleep_supported() })
         && !crate::uvm_r620::published(gpu_id)
@@ -6820,7 +6820,7 @@ pub extern "C" fn nv_rs_ga10x_sleep_supported(gpu_id: u32) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_gsp_alive(gpu_id: u32) -> bool {
     #[cfg(not(test))]
-    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     // SAFETY: `gsp` is live while the slot is published, which the lock keeps so.
     get(gpu_id).is_some_and(|g| !g.gsp.is_null() && unsafe { (*g.gsp).still_runs() })
 }
@@ -6830,7 +6830,7 @@ pub extern "C" fn nv_rs_ga10x_gsp_alive(gpu_id: u32) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_sleep_perf_boosts(gpu_id: u32, asleep: bool) {
     #[cfg(not(test))]
-    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     match get(gpu_id) {
         Some(g) if asleep => crate::gsp_route::pause_perf_boosts(g),
         Some(g) => crate::gsp_route::resume_perf_boosts(g),
@@ -7186,7 +7186,7 @@ fn boot(
     gpu_id: u32,
 ) -> Result<crate::rmapi_node::Ga10xVbiosFacts, i32> {
     let suspend_gen = unsafe { nv_rs_pci_suspend_dma_gen(pci) };
-    if crate::gsp_bringup::native_dma_quarantined(gpu_id) {
+    if crate::gsp_quarantine::native_dma_quarantined(gpu_id) {
         ga10x_gsp::error(
             pci,
             b"GSP-RM slot quarantined after skipped or failed teardown: hardware reset required (gpu_id)\0",
@@ -7199,7 +7199,7 @@ fn boot(
     }
     let cur_dsn = unsafe { nv_rs_pci_dsn(pci) };
     #[cfg(not(test))]
-    let reserve_guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let reserve_guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     // Check any quarantined slot for this `gpu_id`:
     // - If DMA/falcons were not confirmed stopped (`dma_leaked`), refuse new boots until hardware reset.
     // - If quarantined solely for an unrestored GA100 HBM baseline, retry the baseline restore when
@@ -7239,7 +7239,7 @@ fn boot(
     }
     if SLOTS.iter().any(|s| {
         s.state.load(Ordering::Acquire) != FREE && s.gpu_id.load(Ordering::Relaxed) == gpu_id
-    }) || crate::gsp_bringup::native_dma_quarantined(gpu_id)
+    }) || crate::gsp_quarantine::native_dma_quarantined(gpu_id)
     {
         return Err(EBUSY);
     }
@@ -7326,11 +7326,11 @@ fn boot(
         Default::default()
     };
     #[cfg(not(test))]
-    let publish_guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let publish_guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     match r {
         Ok((mut h, rm)) => {
             if !slot.boot_publishable()
-                || crate::gsp_bringup::native_dma_quarantined(gpu_id)
+                || crate::gsp_quarantine::native_dma_quarantined(gpu_id)
                 || unsafe {
                     nv_rs_pci_is_removed(pci) || boot_dma_invalidated_for(pci, suspend_gen)
                 }
@@ -7904,7 +7904,7 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
 /// or had suspend teardown skipped while active/booting: system memory it was given may still be
 /// written.
 pub(crate) fn dma_quarantined(gpu_id: u32) -> bool {
-    quarantine_state(gpu_id) != crate::gsp_bringup::PM_QUARANTINE_NONE
+    quarantine_state(gpu_id) != crate::gsp_quarantine::PM_QUARANTINE_NONE
 }
 
 /// Caller holds the RM API node lock.
@@ -7924,7 +7924,7 @@ pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
 
 /// Reports the PM/AER quarantine state for `gpu_id`'s GA10x slot.
 pub(crate) fn quarantine_state(gpu_id: u32) -> u32 {
-    use crate::gsp_bringup::{
+    use crate::gsp_quarantine::{
         PM_QUARANTINE_BOOT_IN_PROGRESS, PM_QUARANTINE_NONE, PM_QUARANTINE_PERMANENT,
     };
     SLOTS
@@ -8081,7 +8081,7 @@ pub(crate) fn set_leaked_slot_for_test(gpu_id: u32) {
 
 #[cfg(test)]
 pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: impl FnOnce() -> T) -> T {
-    let _guard = crate::gsp_bringup::test_quarantine_lock();
+    let _guard = crate::gsp_quarantine::test_quarantine_lock();
     with_test_control_gpu_in_slot(0, gpu_id, gsp, run)
 }
 
@@ -8092,7 +8092,7 @@ pub(crate) fn with_two_test_control_gpus<T>(
     gsp: &mut Ga10xGsp,
     run: impl FnOnce() -> T,
 ) -> T {
-    let _guard = crate::gsp_bringup::test_quarantine_lock();
+    let _guard = crate::gsp_quarantine::test_quarantine_lock();
     let gsp_ptr = gsp as *mut Ga10xGsp;
     with_test_control_gpu_in_slot(0, gpu_a, unsafe { &mut *gsp_ptr }, || {
         with_test_control_gpu_in_slot(1, gpu_b, unsafe { &mut *gsp_ptr }, run)
@@ -8120,8 +8120,11 @@ mod tests {
     use super::*;
     use crate::gsp_bringup::{
         nv_rs_gpu_pm_mark_suspend_teardown_skipped, nv_rs_gpu_pm_quarantine_state,
-        nv_rs_gpu_pm_suspend_cleanup, reset_native_quarantine_for_test, test_quarantine_lock,
-        PM_QUARANTINE_BOOT_IN_PROGRESS, PM_QUARANTINE_NONE, PM_QUARANTINE_PERMANENT,
+        nv_rs_gpu_pm_suspend_cleanup, reset_native_quarantine_for_test,
+    };
+    use crate::gsp_quarantine::{
+        test_quarantine_lock, PM_QUARANTINE_BOOT_IN_PROGRESS, PM_QUARANTINE_NONE,
+        PM_QUARANTINE_PERMANENT,
     };
 
     /// The boot step that reads the static info decides whether GR information may be shared between clients: on a

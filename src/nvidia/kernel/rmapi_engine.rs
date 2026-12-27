@@ -25963,7 +25963,7 @@ mod tests {
         };
         use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
 
-        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let _qguard = crate::gsp_quarantine::test_quarantine_lock();
         let mock = MockPraminGuard::install();
         let fixture = UvmFfiFixture::new();
         let (pde3, pde0) = unsafe {

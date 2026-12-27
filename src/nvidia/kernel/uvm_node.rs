@@ -19042,7 +19042,7 @@ mod tests {
     /// ever confirmed. Its memory has to be given back all the same.
     #[test]
     fn a_tree_lost_in_a_confirmed_stop_gives_its_memory_back_without_an_unset() {
-        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let _guard = crate::gsp_quarantine::test_quarantine_lock();
         crate::ga10x::reset_slots_for_test();
         let page_trees = PageTreesTestGuard::lock();
         const GPU: u32 = 0x13;
